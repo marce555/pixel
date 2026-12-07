@@ -892,6 +892,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Définition des fournisseurs avec leurs métadonnées
         providers: {
             'local-pixel':  { url: 'http://127.0.0.1:52625/v1',                              isCloud: false, label: 'Pixel dGPU' },
+            'local-qwen4':  { url: 'http://127.0.0.1:52627/v1',                              isCloud: false, label: 'Pixel Qwen4-35B-A3B' },
             'local-igpu':   { url: 'http://127.0.0.1:18081/v1',                              isCloud: false, label: 'Pixel iGPU' },
             'local-ollama': { url: 'http://127.0.0.1:11434/v1',                              isCloud: false, label: 'Ollama' },
             'local-lm':     { url: 'http://127.0.0.1:1234/v1',                               isCloud: false, label: 'LM Studio' },
@@ -920,17 +921,18 @@ document.addEventListener('DOMContentLoaded', () => {
         _localModels: null,
         _oneMinModels: null,
 
-        // Charge la liste des modèles locaux depuis /api/local-models
-        async loadLocalModels() {
-            if (this._localModels) return this._localModels;
+        // Charge la liste des modèles locaux depuis /api/local-models pour un fournisseur précis
+        async loadLocalModels(providerId = 'local-pixel') {
+            this._localModelsByProv = this._localModelsByProv || {};
+            if (this._localModelsByProv[providerId]) return this._localModelsByProv[providerId];
             try {
-                const res = await fetch('/api/local-models');
+                const res = await fetch(`/api/local-models?provider=${encodeURIComponent(providerId)}`);
                 const data = await res.json();
-                this._localModels = data.models || [];
+                this._localModelsByProv[providerId] = data.models || [];
             } catch(e) {
-                this._localModels = [];
+                this._localModelsByProv[providerId] = [];
             }
-            return this._localModels;
+            return this._localModelsByProv[providerId];
         },
 
         // Charge la liste des modèles 1min.AI depuis /api/cloud-models?provider=onemin
@@ -989,16 +991,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 models = await this.loadOneMinModels();
             } else if (prov.isCloud) {
                 models = prov.models || [];
-            } else if (providerId === 'local-igpu') {
-                const loc = await this.loadLocalModels();
-                models = Array.from(new Set(['qwen3.5:9b', ...loc]));
+            } else if (providerId === 'local-qwen4') {
+                const loc = await this.loadLocalModels('local-qwen4');
+                models = Array.from(new Set(['qwen4-35b-a3b', ...loc.filter(m => m && !m.startsWith('d3:') && !m.startsWith('qwen3'))]));
+            } else if (providerId === 'local-igpu' || providerId === 'local-pixel') {
+                const loc = await this.loadLocalModels(providerId);
+                models = Array.from(new Set(['qwen3.5:9b', ...loc.filter(m => m && !m.startsWith('d3:') && !m.toLowerCase().includes('qwen4'))]));
             } else {
-                models = await this.loadLocalModels();
+                models = await this.loadLocalModels(providerId);
             }
 
-            if (currentModel && !models.includes(currentModel)) {
+            // Éviter d'injecter un modèle incohérent (ex. d3:edge ou qwen3.5:9b sur Qwen4)
+            const isMismatchedLocal =
+                (providerId === 'local-qwen4' && currentModel && (currentModel.startsWith('d3:') || currentModel.toLowerCase().startsWith('qwen3'))) ||
+                ((providerId === 'local-pixel' || providerId === 'local-igpu') && currentModel && (currentModel.startsWith('d3:') || currentModel.toLowerCase().includes('qwen4')));
+            if (currentModel && !isMismatchedLocal && !models.includes(currentModel)) {
                 models = [currentModel, ...models];
             }
+            const effectiveModel = isMismatchedLocal ? (models[0] || '') : currentModel;
 
             sel.innerHTML = '';
             if (models.length === 0) {
@@ -1009,7 +1019,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const opt = document.createElement('option');
                 opt.value = m;
                 opt.textContent = m;
-                if (m === currentModel) opt.selected = true;
+                if (m === effectiveModel) opt.selected = true;
                 sel.appendChild(opt);
             });
             if (!sel.value && models.length > 0) sel.value = models[0];
@@ -1082,6 +1092,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (url.includes('api.openai.com')) return 'openai';
             if (url.includes('api.groq.com')) return 'groq';
             if (url.includes('api.anthropic.com')) return 'anthropic';
+            if (url.includes('52627')) return 'local-qwen4';
             if (url.includes('18081')) return 'local-igpu';
             if (url.includes('11434')) return 'local-ollama';
             if (url.includes('1234')) return 'local-lm';
@@ -1153,12 +1164,208 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    // ═══════════════════════════════════════════════════════
+    //  pixelLLMRouter — Hot-Swap & Rollback Qwen4 <-> Qwen3.5
+    // ═══════════════════════════════════════════════════════
+    window.pixelLLMRouter = {
+        state: null,
+        busy: false,
+
+        _pillHTML(status) {
+            if (status === 'online') return '<span style="color:#34d399; font-weight:600;">● En ligne</span>';
+            if (status === 'loading') return '<span style="color:#fbbf24; font-weight:600;">● Chargement…</span>';
+            return '<span style="color:#94a3b8;">○ Hors ligne (mémoire libre)</span>';
+        },
+
+        _showFeedback(text, isError = false) {
+            const box = document.getElementById('llm-action-feedback');
+            if (!box) return;
+            box.style.display = 'block';
+            box.style.borderColor = isError ? 'rgba(239,68,68,0.45)' : 'rgba(52,211,153,0.40)';
+            box.style.color = isError ? '#fca5a5' : '#e2e8f0';
+            box.textContent = text;
+        },
+
+        render(status) {
+            if (!status) return;
+            this.state = status;
+            const active = status.active_profile || 'qwen35-9b';
+            const isQwen4 = active === 'qwen4-35b-a3b';
+
+            const badge = document.getElementById('llm-active-badge');
+            if (badge) {
+                badge.textContent = isQwen4 ? 'ACTIF : Qwen4-35B-A3B' : 'ACTIF : Qwen3.5-9B';
+                badge.style.background = isQwen4 ? 'rgba(16,185,129,0.22)' : 'rgba(59,130,246,0.22)';
+                badge.style.borderColor = isQwen4 ? 'rgba(16,185,129,0.55)' : 'rgba(96,165,250,0.55)';
+                badge.style.color = isQwen4 ? '#6ee7b7' : '#93c5fd';
+            }
+
+            const p4 = status.profiles?.['qwen4-35b-a3b'];
+            const p35 = status.profiles?.['qwen35-9b'];
+
+            const pill4 = document.getElementById('llm-pill-qwen4');
+            if (pill4 && p4) pill4.innerHTML = this._pillHTML(p4.status);
+            const meta4 = document.getElementById('llm-meta-qwen4');
+            if (meta4 && p4) {
+                const lat = p4.avg_latency_ms > 0 ? ` • ${Math.round(p4.avg_latency_ms)} ms` : '';
+                const tps = p4.last_tokens_per_sec > 0 ? ` • ${p4.last_tokens_per_sec.toFixed(1)} tok/s` : '';
+                meta4.textContent = `Hybride RTX 5060 + 32Go RAM${lat}${tps}`;
+            }
+
+            const pill35 = document.getElementById('llm-pill-qwen35');
+            if (pill35 && p35) pill35.innerHTML = this._pillHTML(p35.status);
+            const meta35 = document.getElementById('llm-meta-qwen35');
+            if (meta35 && p35) {
+                const lat = p35.avg_latency_ms > 0 ? ` • ${Math.round(p35.avg_latency_ms)} ms` : '';
+                const tps = p35.last_tokens_per_sec > 0 ? ` • ${p35.last_tokens_per_sec.toFixed(1)} tok/s` : '';
+                meta35.textContent = `Secours / Stable (CUDA)${lat}${tps}`;
+            }
+
+            const card4 = document.getElementById('llm-card-qwen4');
+            const card35 = document.getElementById('llm-card-qwen35');
+            if (card4) card4.style.borderColor = isQwen4 ? 'rgba(52,211,153,0.65)' : 'rgba(255,255,255,0.08)';
+            if (card35) card35.style.borderColor = !isQwen4 ? 'rgba(96,165,250,0.65)' : 'rgba(255,255,255,0.08)';
+
+            const mem = status.memory || {};
+            const vramEl = document.getElementById('llm-vram-text');
+            if (vramEl) {
+                if (mem.vram_total_mb > 0) {
+                    vramEl.textContent = `VRAM : ${(mem.vram_used_mb / 1024).toFixed(2)} / ${(mem.vram_total_mb / 1024).toFixed(2)} Go (${Math.round(mem.vram_percent)}%)`;
+                } else {
+                    vramEl.textContent = 'VRAM : n/d';
+                }
+            }
+            const ramEl = document.getElementById('llm-ram-text');
+            if (ramEl && mem.ram_total_mb > 0) {
+                ramEl.textContent = `RAM : ${(mem.ram_used_mb / 1024).toFixed(1)} / ${(mem.ram_total_mb / 1024).toFixed(1)} Go (${Math.round(mem.ram_percent)}%)`;
+            }
+            const cbEl = document.getElementById('llm-cb-text');
+            if (cbEl) {
+                cbEl.textContent = `Circuit-Breaker : ${status.consecutive_failures || 0}/${status.failure_threshold || 3}`;
+                cbEl.style.color = (status.consecutive_failures || 0) > 0 ? '#fbbf24' : '#94a3b8';
+            }
+
+            const switchBtn = document.getElementById('llm-switch-btn');
+            if (switchBtn && !this.busy) {
+                switchBtn.disabled = !!status.switching;
+                if (isQwen4) {
+                    switchBtn.textContent = '⏪ Revenir sur Qwen3.5-9B (Rollback)';
+                    switchBtn.style.background = 'linear-gradient(90deg, #d97706, #dc2626)';
+                } else {
+                    switchBtn.textContent = '🚀 Activer Qwen4-35B-A3B';
+                    switchBtn.style.background = 'linear-gradient(90deg, #2563eb, #059669)';
+                }
+            }
+
+            const connectionEl = document.querySelector('.header-info p');
+            if (connectionEl && status.profiles?.[active]) {
+                connectionEl.textContent = `Connexion neurale établie via ${status.profiles[active].model} (${isQwen4 ? 'Qwen4 Hybride' : 'Local Stable'})`;
+            }
+        },
+
+        async refreshStatus() {
+            try {
+                const res = await fetch('/api/admin/llm/status');
+                if (!res.ok) return;
+                const data = await res.json();
+                this.render(data);
+            } catch (e) {
+                console.warn('[LLMRouter UI] Impossible de lire /api/admin/llm/status', e);
+            }
+        },
+
+        async toggleProfile() {
+            if (this.busy) return;
+            const current = this.state?.active_profile || 'qwen35-9b';
+            const target = current === 'qwen4-35b-a3b' ? 'qwen35-9b' : 'qwen4-35b-a3b';
+            const targetLabel = target === 'qwen4-35b-a3b'
+                ? 'Qwen4-35B-A3B (arrête Qwen3.5 pour libérer la VRAM/RAM avant chargement)'
+                : 'Qwen3.5-9B (Rollback — arrête Qwen4 pour libérer la RAM/VRAM)';
+
+            if (!confirm(`Confirmer le basculement à chaud vers ${targetLabel} ?`)) {
+                return;
+            }
+
+            this.busy = true;
+            const switchBtn = document.getElementById('llm-switch-btn');
+            if (switchBtn) {
+                switchBtn.disabled = true;
+                switchBtn.textContent = '⏳ Basculement mémoire en cours…';
+            }
+            this._showFeedback(`⏳ Arrêt de l'ancien moteur et chargement de ${target} en cours (jusqu'à 60-120s selon le cache NVMe)…`);
+
+            try {
+                const res = await fetch('/api/admin/llm/switch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ profile: target })
+                });
+                const data = await res.json();
+                if (res.ok && data.status === 'ok') {
+                    if (data.state) this.render(data.state);
+                    this._showFeedback(`✅ Moteur basculé avec succès vers ${target}. Ancien modèle déchargé de la mémoire.`);
+                    if (window.showToast) window.showToast(`✅ Moteur actif : ${target}`, 'info');
+                    await fetchLLMSettings();
+                } else {
+                    if (data.state) this.render(data.state);
+                    this._showFeedback(`❌ Échec du basculement : ${data.error || 'erreur serveur'}`, true);
+                    if (window.showToast) window.showToast(`❌ Basculement échoué`, 'error');
+                }
+            } catch (err) {
+                this._showFeedback(`❌ Erreur réseau lors du basculement : ${err.message}`, true);
+            } finally {
+                this.busy = false;
+                await this.refreshStatus();
+            }
+        },
+
+        async testActiveModel() {
+            const btn = document.getElementById('llm-test-btn');
+            const modeSel = document.getElementById('llm-test-mode');
+            const execProfile = modeSel ? modeSel.value : 'realtime';
+
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = '⏳ Test en cours…';
+            }
+            this._showFeedback(`🧪 Envoi d'un prompt court (${execProfile}) au modèle actif…`);
+
+            try {
+                const res = await fetch('/api/admin/llm/test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ execution_profile: execProfile })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    const tps = Number(data.tokens_per_sec || 0).toFixed(1);
+                    let msg = `✅ [${data.profile} | ${data.execution_profile}] ${data.duration_ms} ms • ${data.completion_tokens} tokens • ${tps} tok/s\nRéponse : ${data.reply}`;
+                    if (data.reasoning_preview) {
+                        msg += `\n(Raisonnement interne isolé : ${data.reasoning_preview})`;
+                    }
+                    this._showFeedback(msg, false);
+                    await this.refreshStatus();
+                } else {
+                    this._showFeedback(`❌ Échec du test : ${data.error || 'backend indisponible'}`, true);
+                }
+            } catch (err) {
+                this._showFeedback(`❌ Erreur réseau pendant le test : ${err.message}`, true);
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = '🧪 Tester le modèle actif';
+                }
+            }
+        }
+    };
+
     // Fonction de chargement des settings au démarrage
     async function fetchLLMSettings() {
         try {
             const res = await fetch('/api/llm_settings');
             const settings = await res.json();
             await pixelLLM.init(settings);
+            await pixelLLMRouter.refreshStatus();
         } catch (e) {
             console.error("Impossible de charger les paramètres LLM", e);
         }

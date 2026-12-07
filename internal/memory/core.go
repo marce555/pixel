@@ -28,19 +28,20 @@ type DynamicGoal struct {
 }
 
 type LLMSettings struct {
-	ActiveMode     string `json:"active_mode"` // "local", "cloud", "auto"
-	CloudAPIKey    string `json:"cloud_api_key"`
-	OneMinAPIKey   string `json:"onemin_api_key,omitempty"`
-	CloudBaseURL   string `json:"cloud_base_url"`
-	CloudModel     string `json:"cloud_model"`
-	LocalBaseURL   string `json:"local_base_url"`
-	LocalModel     string `json:"local_model"`
-	PublishBaseURL string `json:"publish_base_url,omitempty"`
-	PublishModel   string `json:"publish_model,omitempty"`
-	ReviewBaseURL  string `json:"review_base_url,omitempty"`
-	ReviewModel    string `json:"review_model,omitempty"`
-	CodeBaseURL    string `json:"code_base_url"`
-	CodeModel      string `json:"code_model"`
+	ActiveMode       string `json:"active_mode"` // "local", "cloud", "auto"
+	ActiveLLMProfile string `json:"active_llm_profile,omitempty"` // "qwen35-9b" | "qwen4-35b-a3b"
+	CloudAPIKey      string `json:"cloud_api_key"`
+	OneMinAPIKey     string `json:"onemin_api_key,omitempty"`
+	CloudBaseURL     string `json:"cloud_base_url"`
+	CloudModel       string `json:"cloud_model"`
+	LocalBaseURL     string `json:"local_base_url"`
+	LocalModel       string `json:"local_model"`
+	PublishBaseURL   string `json:"publish_base_url,omitempty"`
+	PublishModel     string `json:"publish_model,omitempty"`
+	ReviewBaseURL    string `json:"review_base_url,omitempty"`
+	ReviewModel      string `json:"review_model,omitempty"`
+	CodeBaseURL      string `json:"code_base_url"`
+	CodeModel        string `json:"code_model"`
 }
 
 func (s LLMSettings) ResolveAPIKeyForURL(baseURL string) string {
@@ -533,7 +534,35 @@ func (cm *CoreMemory) GetLLMSettings() LLMSettings {
 			}
 		}
 	}
+	s.LocalModel = sanitizeLocalModelForURL(s.LocalBaseURL, s.LocalModel)
+	s.PublishModel = sanitizeLocalModelForURL(s.PublishBaseURL, s.PublishModel)
+	s.ReviewModel = sanitizeLocalModelForURL(s.ReviewBaseURL, s.ReviewModel)
+	s.CodeModel = sanitizeLocalModelForURL(s.CodeBaseURL, s.CodeModel)
 	return s
+}
+
+// sanitizeLocalModelForURL ensures local Pixel llama-server endpoints always carry a coherent model ID
+// (preventing stale FLM catalog IDs like "d3:edge" or mismatched Qwen3.5/Qwen4 names).
+func sanitizeLocalModelForURL(baseURL, model string) string {
+	u := strings.ToLower(strings.TrimSpace(baseURL))
+	m := strings.TrimSpace(model)
+	mLower := strings.ToLower(m)
+	if strings.Contains(u, "52627") {
+		if m == "" || mLower == "d3:edge" || strings.HasPrefix(mLower, "d3:") || strings.HasPrefix(mLower, "qwen3") {
+			return "qwen4-35b-a3b"
+		}
+	} else if strings.Contains(u, "52625") || strings.Contains(u, "18081") {
+		if m == "" || mLower == "d3:edge" || strings.HasPrefix(mLower, "d3:") || strings.Contains(mLower, "qwen4") {
+			return "qwen3.5:9b"
+		}
+	}
+	return m
+}
+
+func isPixelLocalDGPUEndpoint(baseURL string) bool {
+	u := strings.ToLower(strings.TrimSpace(baseURL))
+	return strings.Contains(u, "127.0.0.1:52625") || strings.Contains(u, "localhost:52625") ||
+		strings.Contains(u, "127.0.0.1:52627") || strings.Contains(u, "localhost:52627")
 }
 
 func (cm *CoreMemory) UpdateLLMSettings(settings LLMSettings) {
@@ -541,8 +570,54 @@ func (cm *CoreMemory) UpdateLLMSettings(settings LLMSettings) {
 		_ = os.WriteFile(".key_1min.txt", []byte(strings.TrimSpace(settings.OneMinAPIKey)+"\n"), 0600)
 		_ = os.Setenv("ONEMIN_API_KEY", strings.TrimSpace(settings.OneMinAPIKey))
 	}
+	settings.LocalModel = sanitizeLocalModelForURL(settings.LocalBaseURL, settings.LocalModel)
+	settings.PublishModel = sanitizeLocalModelForURL(settings.PublishBaseURL, settings.PublishModel)
+	settings.ReviewModel = sanitizeLocalModelForURL(settings.ReviewBaseURL, settings.ReviewModel)
+	settings.CodeModel = sanitizeLocalModelForURL(settings.CodeBaseURL, settings.CodeModel)
+
 	cm.mu.Lock()
+	if strings.TrimSpace(settings.ActiveLLMProfile) == "" {
+		settings.ActiveLLMProfile = cm.LLMSettings.ActiveLLMProfile
+	}
 	cm.LLMSettings = settings
+	cm.mu.Unlock()
+	cm.Save()
+}
+
+// GetActiveLLMProfile returns the persisted local LLM router profile ("qwen35-9b" or "qwen4-35b-a3b").
+func (cm *CoreMemory) GetActiveLLMProfile() string {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	if strings.TrimSpace(cm.LLMSettings.ActiveLLMProfile) == "" {
+		return "qwen35-9b"
+	}
+	return strings.TrimSpace(cm.LLMSettings.ActiveLLMProfile)
+}
+
+// SetActiveLLMProfile persists the selected local LLM profile and keeps LocalBaseURL/LocalModel
+// (plus any local dGPU task brains) coherent with the active engine.
+func (cm *CoreMemory) SetActiveLLMProfile(profileID, baseURL, model string) {
+	cm.mu.Lock()
+	cm.LLMSettings.ActiveLLMProfile = strings.TrimSpace(profileID)
+	if strings.TrimSpace(baseURL) != "" {
+		cm.LLMSettings.LocalBaseURL = strings.TrimSpace(baseURL)
+	}
+	if strings.TrimSpace(model) != "" {
+		cm.LLMSettings.LocalModel = strings.TrimSpace(model)
+	}
+	// Keep local dGPU task brains aligned when hot-swapping between Qwen4 (:52627) and Qwen3.5 (:52625)
+	if isPixelLocalDGPUEndpoint(cm.LLMSettings.PublishBaseURL) {
+		cm.LLMSettings.PublishBaseURL = cm.LLMSettings.LocalBaseURL
+		cm.LLMSettings.PublishModel = cm.LLMSettings.LocalModel
+	}
+	if isPixelLocalDGPUEndpoint(cm.LLMSettings.ReviewBaseURL) {
+		cm.LLMSettings.ReviewBaseURL = cm.LLMSettings.LocalBaseURL
+		cm.LLMSettings.ReviewModel = cm.LLMSettings.LocalModel
+	}
+	if isPixelLocalDGPUEndpoint(cm.LLMSettings.CodeBaseURL) {
+		cm.LLMSettings.CodeBaseURL = cm.LLMSettings.LocalBaseURL
+		cm.LLMSettings.CodeModel = cm.LLMSettings.LocalModel
+	}
 	cm.mu.Unlock()
 	cm.Save()
 }

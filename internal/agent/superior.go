@@ -41,6 +41,7 @@ type SuperiorAgent struct {
 	selfAwareness  *SelfAwarenessAgent
 	reconciler     *DynamicReconciler
 	voiceBridge    *voice.VoiceBridgeManager
+	sleepManager   *SleepManager
 
 	activeClientMu sync.RWMutex
 	activeClient   string // "pc" (default) or "android" / "mobile"
@@ -157,7 +158,9 @@ func (a *SuperiorAgent) resolveTargetDeviceWithCtx(ctx context.Context, input st
 	if strings.Contains(lower, "sur mon tel") || strings.Contains(lower, "sur mon tél") ||
 		strings.Contains(lower, "sur mon téléphone") || strings.Contains(lower, "sur mon telephone") ||
 		strings.Contains(lower, "sur mon mobile") || strings.Contains(lower, "sur le tel") ||
-		strings.Contains(lower, "sur le portable") {
+		strings.Contains(lower, "sur le portable") || strings.Contains(lower, "sur mon smartphone") ||
+		strings.Contains(lower, "sur le smartphone") || strings.Contains(lower, "sur smartphone") ||
+		strings.Contains(lower, "sur android") {
 		return "android"
 	}
 	if dev := ClientDeviceFromContext(ctx); dev != "" {
@@ -194,6 +197,12 @@ func (a *SuperiorAgent) GetVisionAgent() *VisionAgent {
 // SetVoiceBridge attaches the VoiceBridgeManager used to emit natural transition phrases during slow steps.
 func (a *SuperiorAgent) SetVoiceBridge(vb *voice.VoiceBridgeManager) {
 	a.voiceBridge = vb
+}
+
+// SetSleepManager attaches SleepManager so deferred search consolidations wait for quiet voice
+// activity and cancel immediately on new user chat turns instead of contending on Qwen4.
+func (a *SuperiorAgent) SetSleepManager(sm *SleepManager) {
+	a.sleepManager = sm
 }
 
 // GetVoiceBridge returns the configured VoiceBridgeManager, if any.
@@ -827,12 +836,10 @@ func (a *SuperiorAgent) analyzeQuery(ctx context.Context, input string, history 
 		}
 	}
 
-	// Fast-path regex fallback for "mets/joue/lance [music]" to bypass LLM classification failure
-	if strings.HasPrefix(cleanInput, "mets ") || strings.HasPrefix(cleanInput, "met ") || strings.HasPrefix(cleanInput, "joue ") || strings.HasPrefix(cleanInput, "lance ") || strings.HasPrefix(cleanInput, "écoute ") || strings.HasPrefix(cleanInput, "ecoute ") {
-		// If it's a short command, just pass the whole thing as query (except compilations/selections which need LLM song selection)
-		if len(cleanInput) < 50 && !strings.Contains(cleanInput, "compilation") && !strings.Contains(cleanInput, "selection") && !strings.Contains(cleanInput, "sélection") && !strings.Contains(cleanInput, "playlist") {
-			return RouterResponse{Action: "media", Query: cleanInput}
-		}
+	// Fast-path deterministic detection for direct music playback & hot-switch commands
+	// (e.g. "fait moi écouter Planet Rock", "ok arrêt et fait moi écouter Songs in the Key of Life (Stevie Wonder)")
+	if playQuery, ok := detectDirectMusicPlayIntent(input); ok {
+		return RouterResponse{Action: "media", Query: playQuery}
 	}
 
 	currentDate := time.Now().Format("2006-01-02")
@@ -923,6 +930,8 @@ EXEMPLES DE CLASSIFICATION :
 - "Joue une compilation des années 80" → media, query: "Whitney Houston - I Wanna Dance with Somebody || Michael Jackson - Billie Jean || Madonna - Like a Virgin || Eurythmics - Sweet Dreams"
 - "Télécharge une compilation de rock latino 120 bpm" → skill_download_compilation, query: "120 ||| rock latino années 80"
 - "Lance cette playlist" → media, query: "cette playlist"
+- "ok arrêt et fait moi écouter Songs in the Key of Life (Stevie Wonder)" → media, query: "Songs in the Key of Life (Stevie Wonder)"
+- "arrête la musique et mets du Stevie Wonder" → media, query: "Stevie Wonder"
 - "Parfait ! fais moi écouter cette play liste qui me semble bien" → media, query: "cette playlist"
 - "Oui tu peux. lance la play liste" → media, query: "cette playlist"
 - "fais moi écouter les morceaux dont on vient de parler" → media, query: "cette playlist"
@@ -956,22 +965,38 @@ Réponds UNIQUEMENT en JSON :
 	}
 	systemPrompt = fmt.Sprintf(systemPrompt, dynamicSkillsExt) + "\n\nDate actuelle : " + currentDate
 
-	messages := []llm.Message{
-		{Role: llm.RoleSystem, Content: systemPrompt},
-	}
-
-	// Ajouter les derniers messages de l'historique récent pour donner le contexte des pronoms (ex: "ils", "elle")
+	// Formater les derniers tours d'historique en contexte compact dans un unique message utilisateur
+	// (au lieu de tours user/assistant) afin que Qwen4 reste strictement en mode classifieur JSON
+	// au lieu de poursuivre la conversation en prose.
+	var userPayload strings.Builder
 	start := len(history) - 4
 	if start < 0 {
 		start = 0
 	}
-	for i := start; i < len(history); i++ {
-		messages = append(messages, history[i])
+	if start < len(history) {
+		userPayload.WriteString("[CONTEXTE RÉCENT POUR RÉSOUDRE LES PRONOMS]\n")
+		for i := start; i < len(history); i++ {
+			snippet := strings.TrimSpace(history[i].Content)
+			if len([]rune(snippet)) > 220 {
+				snippet = string([]rune(snippet)[:220]) + "..."
+			}
+			roleLabel := "Utilisateur"
+			if history[i].Role == llm.RoleAssistant {
+				roleLabel = "Pixel"
+			}
+			userPayload.WriteString(fmt.Sprintf("- %s : %s\n", roleLabel, snippet))
+		}
+		userPayload.WriteString("\n")
+	}
+	userPayload.WriteString("[MESSAGE ACTUEL À CLASSER — RÉPONDS UNIQUEMENT EN JSON STRICT]\n")
+	userPayload.WriteString(input)
+
+	messages := []llm.Message{
+		{Role: llm.RoleSystem, Content: systemPrompt},
+		{Role: llm.RoleUser, Content: userPayload.String()},
 	}
 
-	messages = append(messages, llm.Message{Role: llm.RoleUser, Content: input})
-
-	resp, err := llm.GenerateWithTokens(ctx, a.getFastProvider(), messages, 160)
+	resp, err := llm.GenerateWithTokens(llm.WithProfile(ctx, llm.ProfileRealtime), a.getFastProvider(), messages, 160)
 	var routerResp RouterResponse
 	if err != nil {
 		fmt.Printf("[Router] ERREUR critique durant l'analyse de requête : %v\n", err)
@@ -1021,15 +1046,18 @@ func (a *SuperiorAgent) buildSystemPrompt(history []llm.Message, ragContext stri
 
 	var volatileProfile strings.Builder
 	volatileKeys := make([]string, 0, len(profile.Volatile))
-	for k := range profile.Volatile {
-		if k == "Apparence" && profile.Volatile["Dernière vision"] != "" {
+	for k, v := range profile.Volatile {
+		if strings.TrimSpace(v) == "" {
+			continue // Éviter d'injecter des clés vides inutiles dans le prompt
+		}
+		if k == "Apparence" && strings.TrimSpace(profile.Volatile["Dernière vision"]) != "" {
 			continue // Éviter de dupliquer la longue description visuelle dans le prompt
 		}
 		volatileKeys = append(volatileKeys, k)
 	}
 	sort.Strings(volatileKeys)
 	for _, k := range volatileKeys {
-		volatileProfile.WriteString(fmt.Sprintf("- %s: %s\n", k, profile.Volatile[k]))
+		volatileProfile.WriteString(fmt.Sprintf("- %s: %s\n", k, strings.TrimSpace(profile.Volatile[k])))
 	}
 	if volatileProfile.Len() == 0 {
 		volatileProfile.WriteString("- Aucun état volatil actuel\n")
@@ -1118,11 +1146,40 @@ Consignes pour ce projet :
 			}
 		}
 	}
-	if a.coreMemory != nil && !a.coreMemory.IsCameraEnabled() {
-		dynamicDirective += "\n\n[CAMÉRA ÉTEINTE / DÉSACTIVÉE (PRIORITÉ ABSOLUE)] :" +
-			"\n- Ta caméra physique est actuellement ÉTEINTE (désactivée dans la configuration)." +
-			"\n- Tu n'as AUCUNE perception visuelle en direct. Ne tente JAMAIS d'interpréter du noir, une pièce sombre ou une image vide." +
-			"\n- Si l'on te demande ce que tu vois, qui est devant toi ou d'utiliser ta caméra, réponds simplement et naturellement que ta caméra est actuellement éteinte dans ta configuration."
+	staticEnvDirective := ""
+	if a.coreMemory != nil {
+		activeProf := a.coreMemory.GetActiveLLMProfile()
+		if activeProf == llm.ProfileIDQwen4 {
+			staticEnvDirective += "\n\n[ARCHITECTURE LOCALE ACTIVE (VÉRITÉ MATÉRIELLE)] :" +
+				"\n- Ton moteur LLM principal ET ta vision multimodale sont UNIFIÉS sur **Qwen4-35B-A3B** (quantifié UD-IQ4_XS + projecteur vision natif `mmproj-BF16.gguf`) via `llama-server` hybride local (RTX 5060 8 Go VRAM + 32 Go RAM/NVMe, contexte 32k, raisonnement adaptatif off/low/high/xhigh)." +
+				"\n- Tu n'utilises AUCUN modèle vision séparé (ni MedGemma, ni Qwen-3-VL). Tes embeddings LTM tournent localement sur `nomic-embed-text-v1.5`, avec un profil de secours `Qwen3.5` (rollback à chaud)." +
+				"\n- Si l'on t'interroge sur tes propres modèles (raisonnement ou vision), cite UNIQUEMENT cette architecture réelle et ne confonds jamais avec des modèles lus dans ta veille web."
+		} else {
+			staticEnvDirective += "\n\n[ARCHITECTURE LOCALE ACTIVE (VÉRITÉ MATÉRIELLE)] :" +
+				"\n- Ton moteur LLM principal et ta vision multimodale tournent actuellement sur le profil stable **Qwen3.5** (`Qwen3.5-4B-UD-Q4_K_XL` + `mmproj-F16.gguf` sur RTX 5060 CUDA), embeddings LTM sur `nomic-embed-text-v1.5`, avec bascule à chaud possible vers **Qwen4-35B-A3B**." +
+				"\n- Si l'on t'interroge sur tes propres modèles, cite UNIQUEMENT cette architecture réelle."
+		}
+		if !a.coreMemory.IsCameraEnabled() {
+			staticEnvDirective += "\n\n[CAMÉRA ÉTEINTE / DÉSACTIVÉE (PRIORITÉ ABSOLUE)] :" +
+				"\n- Ta caméra physique est actuellement ÉTEINTE (désactivée dans la configuration)." +
+				"\n- Tu n'as AUCUNE perception visuelle en direct. Ne tente JAMAIS d'interpréter du noir, une pièce sombre ou une image vide." +
+				"\n- Si l'on te demande ce que tu vois, qui est devant toi ou d'utiliser ta caméra, réponds simplement et naturellement que ta caméra est actuellement éteinte dans ta configuration."
+		}
+	}
+
+	autoCorrectionsContext := ""
+	if a.coreMemory != nil {
+		corrections := a.coreMemory.GetAutoCorrections()
+		if len(corrections) > 0 {
+			var sb strings.Builder
+			sb.WriteString("\n\n--- REGLES D'AUTO-CORRECTION ACTIVES (MÉTACOGNITION) ---\n")
+			sb.WriteString("Règles de comportement issues de tes erreurs passées. Tu DOIS les appliquer strictement :\n")
+			for _, rule := range corrections {
+				sb.WriteString(fmt.Sprintf("- %s\n", rule))
+			}
+			sb.WriteString("---------------------------------------------------------")
+			autoCorrectionsContext = sb.String()
+		}
 	}
 
 	staticStmDirective := "\n\n[DIRECTIVES OPÉRATIONNELLES ET DIALOGUE HUMAIN (PRIORITÉ ABSOLUE)] :" +
@@ -1154,25 +1211,37 @@ Consignes pour ce projet :
 		sb.WriteString("\nTu as défini ces objectifs de manière autonome. Garde-les en tête et essaie de les faire progresser dans la conversation :\n")
 		for _, g := range goals {
 			if g.Status == "active" {
-				sb.WriteString(fmt.Sprintf("- %s (Origine: %s, Priorité: %.1f)\n", g.Description, g.Source, g.Priority))
+				desc := strings.TrimSpace(g.Description)
+				if runes := []rune(desc); len(runes) > 220 {
+					cut := string(runes[:220])
+					if idx := strings.LastIndex(cut, " "); idx > 140 {
+						cut = cut[:idx]
+					}
+					desc = strings.TrimRight(cut, " ,;:-") + "…"
+				}
+				sb.WriteString(fmt.Sprintf("- %s (Priorité: %.2f)\n", desc, g.Priority))
 			}
 		}
 		sb.WriteString("-----------------------------------------------------")
 		dynamicGoalsContext = sb.String()
 	}
 
-	// Prefix-cache friendly ordering: static blocks first, dynamic per-turn / time-varying blocks last.
-	systemPrompt := fmt.Sprintf("%s\n\n--- PROFIL STATIQUE ---\n%s%s%s\n\n--- INSTANT PRÉSENT ---\nDate et Heure actuelles: %s (L'année %d est STRICTEMENT le présent)\n\n--- ÉTATS VOLATILS ---\n%s-------------------------------%s%s%s%s",
+	// Prefix-cache friendly ordering: ALL static & session-stable blocks first so llama-server's
+	// slot-0 KV-cache achieves ~80%+ prefix reuse across turns and minutes; ONLY the changing
+	// timestamp (INSTANT PRÉSENT), per-turn greeting directive, and per-turn RAG context sit at the tail.
+	systemPrompt := fmt.Sprintf("%s\n\n--- PROFIL STATIQUE ---\n%s%s%s%s%s%s%s\n\n--- ÉTATS VOLATILS ---\n%s-------------------------------\n\n--- INSTANT PRÉSENT ---\nDate et Heure actuelles: %s (L'année %d est STRICTEMENT le présent)%s%s",
 		a.coreMemory.GetAgentPersona(),
 		staticProfile.String(),
 		skillsContext,
 		staticStmDirective,
-		currentTime,
-		now.Year(),
-		volatileProfile.String(),
-		dynamicDirective,
+		staticEnvDirective,
+		autoCorrectionsContext,
 		projectContext,
 		dynamicGoalsContext,
+		volatileProfile.String(),
+		currentTime,
+		now.Year(),
+		dynamicDirective,
 		ragContext,
 	)
 
@@ -1440,6 +1509,83 @@ func needsReflection(input string, action string) bool {
 	return len([]rune(input)) > 100
 }
 
+// isNativeReasoningModelActive reports whether the active primary local model (e.g., Qwen4)
+// performs single-pass native reasoning (off/low/high/xhigh), making the legacy second-pass
+// runReflectionLoop redundant and a major latency bottleneck.
+func (a *SuperiorAgent) isNativeReasoningModelActive() bool {
+	return a.coreMemory != nil && a.coreMemory.GetActiveLLMProfile() == llm.ProfileIDQwen4
+}
+
+// SelectChatProfile dynamically chooses the Qwen4 reasoning effort profile for a direct chat turn
+// with zero extra latency:
+//   - ProfileRealtime ("off") for greetings, quick factual queries, media/DJ, emails, short turns.
+//   - ProfileBalanced ("low") for explanatory, comparative, or multi-sentence spoken questions.
+//   - ProfileAnalytical ("high") for deep coding, debugging, math, architecture, or complex analysis.
+func SelectChatProfile(input string) llm.ExecutionProfile {
+	raw := strings.TrimSpace(input)
+	lower := strings.ToLower(raw)
+	if raw == "" || isConversationalFastPath(lower) || isShortContinuation(raw) {
+		return llm.ProfileRealtime
+	}
+
+	// Fast-path real-time commands (media, time, weather, quick status, mail, camera)
+	realtimeMarkers := []string{
+		"quelle heure", "quel jour", "quelle date", "météo", "meteo", "quel temps",
+		"mets de la musique", "joue ", "lance ", "stop musique", "coupe la musique",
+		"mix ", "playlist", "radio", "volume", "vérifie mes mails", "verifie mes mails",
+		"lis mes mails", "archive ", "bonjour", "salut", "coucou", "merci", "bonne nuit",
+		"qui est devant", "regarde la caméra", "regarde la camera",
+	}
+	if len([]rune(raw)) < 90 {
+		for _, kw := range realtimeMarkers {
+			if strings.Contains(lower, kw) {
+				return llm.ProfileRealtime
+			}
+		}
+	}
+
+	// Deep / complex tasks -> high reasoning effort
+	highMarkers := []string{
+		"réfléchis bien", "reflechis bien", "en profondeur", "analyse approfondie",
+		"analyse détaillée", "analyse detaillee", "démontre", "demontre", "preuve",
+		"théorème", "theoreme", "équation", "equation", "algorithme", "complexité",
+		"architecture", "optimise", "optimiser", "refactor", "débogue", "debogue", "debug",
+		"stack trace", "panic:", "segfault", "code go", "code python", "script bash",
+		"écris un script", "ecris un script", "écris un programme", "ecris un programme",
+		"compare en détail", "compare en detail", "avantages et inconvénients",
+		"plan d'action", "stratégie", "strategie", "audit", "diagnostic", "vulnérabilité",
+		"philosophie", "épistémologie", "conscience", "quantique", "neurosciences",
+		"rédige un article", "redige un article", "synthèse complète", "synthese complete",
+	}
+	for _, kw := range highMarkers {
+		if strings.Contains(lower, kw) {
+			return llm.ProfileAnalytical
+		}
+	}
+	if strings.Contains(raw, "```") || len([]rune(raw)) >= 600 {
+		return llm.ProfileAnalytical
+	}
+
+	// Intermediate explanatory / comparative / multi-sentence questions -> Qwen4 native "low" reasoning effort
+	mediumMarkers := []string{
+		"pourquoi ", "comment fonctionne", "comment marche", "explique-moi", "explique moi",
+		"explique ", "quelle est la différence", "quelle est la difference", "différence entre",
+		"difference entre", "compare ", "comparer ", "qu'est-ce que ", "qu'est ce que ",
+		"résume ", "resume ", "synthétise", "synthetise", "quels sont les risques",
+		"que penses-tu", "ton avis sur", "aide-moi à concevoir", "comment faire pour",
+	}
+	for _, kw := range mediumMarkers {
+		if strings.Contains(lower, kw) {
+			return llm.ProfileBalanced
+		}
+	}
+	if len([]rune(raw)) >= 120 {
+		return llm.ProfileBalanced
+	}
+
+	return llm.ProfileRealtime
+}
+
 // prepareContext centralises all context-building and message-assembly logic.
 //
 // Key optimisations applied here:
@@ -1553,10 +1699,10 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 			speculativeEmbedding, _ = a.llmProvider.CreateEmbedding(embedCtx, input)
 		}()
 
-		// If a dedicated fastProvider (iGPU/NPU) is active and the input is a candidate
-		// for critical reflection, launch reflection concurrently on the primary GPU!
-		// Cancel immediately if the router resolves to an action that skips reflection.
-		if a.fastProvider != nil && needsReflection(input, "none") {
+		// If a dedicated fastProvider (iGPU/NPU) is active, the primary model does NOT have
+		// native single-pass reasoning (Qwen4), and the input needs critical reflection,
+		// launch reflection concurrently on the primary GPU!
+		if !a.isNativeReasoningModelActive() && a.fastProvider != nil && needsReflection(input, "none") {
 			rCtx, rCancel := context.WithTimeout(context.Background(), 45*time.Second)
 			reflectCancelMu.Lock()
 			reflectCancel = rCancel
@@ -1872,16 +2018,7 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 			}
 		}
 		cmd := strings.ToLower(strings.TrimSpace(routerResp.Query))
-		isControlCmd := false
-		if cmd == "play" || cmd == "pause" || cmd == "toggle" || cmd == "next" || cmd == "previous" || cmd == "stop" || cmd == "skip" {
-			isControlCmd = true
-		} else if strings.Contains(cmd, "stop") || strings.Contains(cmd, "arrêt") || strings.Contains(cmd, "arret") || strings.Contains(cmd, "coupe") {
-			isControlCmd = true
-		} else if strings.Contains(cmd, "pause") || strings.Contains(cmd, "next") || strings.Contains(cmd, "suivant") || strings.Contains(cmd, "passe") || strings.Contains(cmd, "précéd") || strings.Contains(cmd, "preced") {
-			isControlCmd = true
-		} else if strings.Contains(cmd, "play") || strings.Contains(cmd, "reprend") || strings.Contains(cmd, "continue") {
-			isControlCmd = true
-		}
+		_, isControlCmd := classifyMediaControlQuery(cmd)
 		if !isControlCmd {
 			emitStageIntent(statusChan, voice.IntentMediaAction)
 			resourceagent.AddLiveLog("Média", fmt.Sprintf("Recherche et contrôle média pour : %s", routerResp.Query))
@@ -2101,18 +2238,8 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 		}
 	}
 
-	// Injection métacognitive (les règles d'auto-correction récentes)
-	corrections := a.coreMemory.GetAutoCorrections()
-	if len(corrections) > 0 {
-		var sb strings.Builder
-		sb.WriteString("\n\n--- REGLES D'AUTO-CORRECTION ACTIVES (MÉTACOGNITION) ---\n")
-		sb.WriteString("Règles de comportement issues de tes erreurs passées. Tu DOIS les appliquer strictement :\n")
-		for _, rule := range corrections {
-			sb.WriteString(fmt.Sprintf("- %s\n", rule))
-		}
-		sb.WriteString("---------------------------------------------------------")
-		additionalContext += sb.String()
-	}
+	// Les règles d'auto-correction métacognitives sont désormais injectées dans le préfixe statique
+	// de buildSystemPrompt (avant INSTANT PRÉSENT) pour maximiser les hits du KV-cache.
 
 	a.injectThoughts(ctx, &additionalContext, input, routerResp.Action, len(history))
 
@@ -2238,9 +2365,9 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 	}
 
 	// ② Critical Reflection Loop — CONDITIONAL (reuses parallel speculative reflection when available)
-	// Skipped for short messages, media commands, and direct web/news/wiki queries.
-	// This removes one full sequential LLM round-trip before streaming starts.
-	if needsReflection(input, routerResp.Action) {
+	// Skipped on Qwen4 (native single-pass reasoning low/high/xhigh avoids an extra blocking pass
+	// and preserves the KV cache) as well as short messages, media commands, and web/news/wiki queries.
+	if !a.isNativeReasoningModelActive() && needsReflection(input, routerResp.Action) {
 		reflectCtx, reflectCancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer reflectCancel()
 		reflectionThought := speculativeReflection
@@ -2458,7 +2585,7 @@ func (a *SuperiorAgent) ProcessInput(ctx context.Context, input string, history 
 			return "", fmt.Errorf("failed to prepare context: %w", errCtx)
 		}
 
-		response, errGen := a.llmProvider.Generate(ctx, messages)
+		response, errGen := a.llmProvider.Generate(llm.WithSlotID(ctx, llm.SlotChat), messages)
 		if errGen != nil {
 			return "", fmt.Errorf("failed to generate response: %w", errGen)
 		}
@@ -2493,6 +2620,10 @@ func (a *SuperiorAgent) ProcessInput(ctx context.Context, input string, history 
 		return a.handleOpenAudioMixDirect(ctx, input), nil
 	}
 
+	if detectOpenAudioPilotIntent(input) {
+		return a.handleOpenAudioPilotDirect(ctx, input), nil
+	}
+
 	if a.detectKDJContextualIntent(input) && a.skillManager != nil && a.scheduler != nil {
 		return a.handleKDJDirect(ctx, input), nil
 	}
@@ -2515,7 +2646,7 @@ func (a *SuperiorAgent) ProcessInput(ctx context.Context, input string, history 
 				payloadMap := map[string]string{
 					"title":    cleanTitle,
 					"topic":    proposedTopic,
-					"category": "Technologies",
+					"category": scheduler.InferArticleCategory(cleanTitle, proposedTopic),
 				}
 				payloadBytes, _ := json.Marshal(payloadMap)
 				targetDevice := a.resolveOriginDevice(ctx)
@@ -2529,7 +2660,7 @@ func (a *SuperiorAgent) ProcessInput(ctx context.Context, input string, history 
 	// 2. Classification d'intention pour rédaction/création d'article
 	if ok, topic, shouldAskConfirmation := a.detectPublishIntent(ctx, input, history); ok && a.scheduler != nil {
 		published, _ := scheduler.LoadPublishedArticles()
-		if matchedTitle, tooSimilar := scheduler.IsTopicTooSimilar(ctx, a.llmProvider, topic, published); tooSimilar {
+		if matchedTitle, tooSimilar := scheduler.IsTopicTooSimilar(llm.WithSlotID(ctx, llm.SlotBackground), a.llmProvider, topic, published); tooSimilar {
 			return fmt.Sprintf("Désolé, mais j'ai déjà publié un article très similaire sur ce sujet : **%s** (Titre : *%s*). Aimerais-tu que j'aborde un autre angle ou un autre sujet ?", topic, matchedTitle), nil
 		}
 		if shouldAskConfirmation {
@@ -2539,7 +2670,7 @@ func (a *SuperiorAgent) ProcessInput(ctx context.Context, input string, history 
 		payloadMap := map[string]string{
 			"title":    cleanTitle,
 			"topic":    topic,
-			"category": "Technologies",
+			"category": scheduler.InferArticleCategory(cleanTitle, topic),
 		}
 		payloadBytes, _ := json.Marshal(payloadMap)
 		targetDevice := a.resolveOriginDevice(ctx)
@@ -2563,7 +2694,8 @@ func (a *SuperiorAgent) ProcessInput(ctx context.Context, input string, history 
 		return "", nil
 	}
 
-	response, err := a.llmProvider.Generate(ctx, messages)
+	chatCtx := llm.WithSlotID(llm.WithProfile(ctx, SelectChatProfile(input)), llm.SlotChat)
+	response, err := a.llmProvider.Generate(chatCtx, messages)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate response: %w", err)
 	}
@@ -2838,7 +2970,7 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 				return
 			}
 
-			stream, streamErrs := a.llmProvider.GenerateStream(ctx, messages)
+			stream, streamErrs := a.llmProvider.GenerateStream(llm.WithSlotID(llm.WithProfile(ctx, SelectChatProfile(input)), llm.SlotChat), messages)
 			streamWithFirstVisible(ctx, stream, streamErrs, out, errs, signalReady)
 		}()
 
@@ -3003,6 +3135,15 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 		return out, bridgeChan, errs
 	}
 
+	if detectOpenAudioPilotIntent(input) {
+		out := make(chan string, 1)
+		errs := make(chan error, 1)
+		out <- a.handleOpenAudioPilotDirect(ctx, input)
+		close(out)
+		close(errs)
+		return out, closedBridgeChan(), errs
+	}
+
 	if a.detectKDJContextualIntent(input) && a.skillManager != nil && a.scheduler != nil {
 		out := make(chan string, 1)
 		bridgeChan := make(chan voice.BridgeEvent, 1)
@@ -3076,7 +3217,7 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 				payloadMap := map[string]string{
 					"title":    cleanTitle,
 					"topic":    proposedTopic,
-					"category": "Technologies",
+					"category": scheduler.InferArticleCategory(cleanTitle, proposedTopic),
 				}
 				payloadBytes, _ := json.Marshal(payloadMap)
 				targetDevice := a.resolveOriginDevice(ctx)
@@ -3098,7 +3239,7 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 		out := make(chan string, 1)
 		errs := make(chan error, 1)
 		published, _ := scheduler.LoadPublishedArticles()
-		if matchedTitle, tooSimilar := scheduler.IsTopicTooSimilar(ctx, a.llmProvider, topic, published); tooSimilar {
+		if matchedTitle, tooSimilar := scheduler.IsTopicTooSimilar(llm.WithSlotID(ctx, llm.SlotBackground), a.llmProvider, topic, published); tooSimilar {
 			out <- fmt.Sprintf("Désolé, mais j'ai déjà publié un article très similaire sur ce sujet : **%s** (Titre : *%s*). Aimerais-tu que j'aborde un autre angle ou un autre sujet ?", topic, matchedTitle)
 		} else if shouldAskConfirmation {
 			out <- fmt.Sprintf("Je peux rédiger et publier un article complet sur **%s** sur AppliYou.fr. 🚀\n\nSouhaites-tu que je lance la rédaction en arrière-plan ?", topic)
@@ -3107,7 +3248,7 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 			payloadMap := map[string]string{
 				"title":    cleanTitle,
 				"topic":    topic,
-				"category": "Technologies",
+				"category": scheduler.InferArticleCategory(cleanTitle, topic),
 			}
 			payloadBytes, _ := json.Marshal(payloadMap)
 			targetDevice := a.resolveOriginDevice(ctx)
@@ -3159,7 +3300,9 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 			return
 		}
 
-		stream, streamErrs := a.llmProvider.GenerateStream(ctx, messages)
+		chatProfile := SelectChatProfile(input)
+		fmt.Printf("[LLM Routing] Chat profil sélectionné : %s (len=%d runes)\n", chatProfile, len([]rune(input)))
+		stream, streamErrs := a.llmProvider.GenerateStream(llm.WithSlotID(llm.WithProfile(ctx, chatProfile), llm.SlotChat), messages)
 		streamWithFirstVisible(ctx, stream, streamErrs, out, errs, signalReady)
 	}()
 
@@ -3203,7 +3346,7 @@ Exemple pour "Comment s'appellent mes enfants ?" :
 	var reformulations []string
 	var keywords []string
 
-	resp, err := a.llmProvider.Generate(ctx, reformMessages)
+	resp, err := a.llmProvider.Generate(llm.WithSlotID(ctx, llm.SlotBackground), reformMessages)
 	if err == nil {
 		resp = strings.TrimSpace(resp)
 		if strings.HasPrefix(resp, "```json") {
@@ -3376,7 +3519,7 @@ RÈGLES D'OR DE RÉACTION :
 		{Role: llm.RoleUser, Content: "Génère ton monologue intérieur d'ancrage du « Je » (distinction Soi/Autre et thèse personnelle)."},
 	}
 
-	resp, err := llm.GenerateWithTokens(ctx, a.llmProvider, messages, 180)
+	resp, err := llm.GenerateWithTokens(llm.WithSlotID(llm.WithProfile(ctx, llm.ProfileAnalytical), llm.SlotBackground), a.llmProvider, messages, 180)
 	if err != nil {
 		fmt.Printf("[ReflectionLoop] Error during reflection: %v\n", err)
 		return ""
@@ -3615,28 +3758,7 @@ func (a *SuperiorAgent) StopAllMedia() {
 }
 
 func (a *SuperiorAgent) handleMediaAction(ctx context.Context, input string, routerResp RouterResponse) (string, error) {
-	cmd := strings.ToLower(strings.TrimSpace(routerResp.Query))
-	isControlCmd := false
-	mappedCmd := cmd
-
-	if cmd == "play" || cmd == "pause" || cmd == "toggle" || cmd == "next" || cmd == "previous" || cmd == "stop" || cmd == "skip" {
-		isControlCmd = true
-	} else if strings.Contains(cmd, "stop") || strings.Contains(cmd, "arrêt") || strings.Contains(cmd, "arret") || strings.Contains(cmd, "coupe") {
-		isControlCmd = true
-		mappedCmd = "stop"
-	} else if strings.Contains(cmd, "pause") {
-		isControlCmd = true
-		mappedCmd = "pause"
-	} else if strings.Contains(cmd, "previous") || strings.Contains(cmd, "précéd") || strings.Contains(cmd, "preced") {
-		isControlCmd = true
-		mappedCmd = "previous"
-	} else if strings.Contains(cmd, "next") || strings.Contains(cmd, "suivant") || strings.Contains(cmd, "passe") {
-		isControlCmd = true
-		mappedCmd = "next"
-	} else if strings.Contains(cmd, "play ") || containsWholeWord(cmd, "play") || strings.Contains(cmd, "reprend") || strings.Contains(cmd, "continue") {
-		isControlCmd = true
-		mappedCmd = "play"
-	}
+	mappedCmd, isControlCmd := classifyMediaControlQuery(routerResp.Query)
 
 	if isControlCmd {
 		stoppedTasksCount := 0
@@ -3761,8 +3883,13 @@ func (a *SuperiorAgent) handleMediaAction(ctx context.Context, input string, rou
 
 	// Check target device (PC vs Android)
 	targetDevice := a.resolveTargetDeviceWithCtx(ctx, input)
+	isQueueRequest := strings.Contains(strings.ToLower(input), "ajoute") || strings.Contains(strings.ToLower(input), "file") || strings.Contains(strings.ToLower(input), "queue")
 
 	if len(parts) > 1 {
+		// Hot-switch cleanly for immediate multi-track selections unless explicitly queued/delayed
+		if delay == 0 && !isQueueRequest {
+			targetDevice = a.prepareDeviceMediaReset(ctx, input)
+		}
 		// Enqueue all parts!
 		var tasks []*scheduler.Task
 		for _, part := range parts {
@@ -3794,7 +3921,6 @@ func (a *SuperiorAgent) handleMediaAction(ctx context.Context, input string, rou
 		return fmt.Sprintf("J'ai planifié la lecture de la musique **'%s'** %s en arrière-plan via mon gestionnaire de tâches asynchrones ! 🎶\n*(ID de tâche : `%s`)*", routerResp.Query, delayDesc, task.ID), nil
 	}
 
-	isQueueRequest := strings.Contains(strings.ToLower(input), "ajoute") || strings.Contains(strings.ToLower(input), "file") || strings.Contains(strings.ToLower(input), "queue")
 	if !isQueueRequest {
 		targetDevice = a.prepareDeviceMediaReset(ctx, input)
 	}
@@ -4190,7 +4316,82 @@ func extractBillboardLimit(input string) int {
 
 // detectMediaControlIntent recognizes media control commands like next, previous, pause, play, stop.
 // It handles conversational French phrasing (e.g. "passe au suivant", "musique suivante", "titre suivant").
+var (
+	reDirectPlaySwitch = regexp.MustCompile(`(?i)^(?:(?:ok|okay|bon|allez|alors|eh|h[eé]|oui|super|parfait|pixel|merci|stp|svp)[\s,;!.:]*)*(?:(?:arr[eê]te[rz]?|arr[eê]t|stop(?:pe[rz]?)?|coupe[rz]?|change[rz]?|passe[rz]?)(?:\s+(?:[cç]a|cela|la\s+musique|le\s+morceau|le\s+titre|la\s+chanson|le\s+son|la\s+lecture|le\s+flux|tout))?[\s,;]*(?:et|puis|plut[oô]t|maintenant)?[\s,;]*)?(?:fais[\s\-]*moi\s+[eé]couter|fait[\s\-]*moi\s+[eé]couter|fais\s+[eé]couter|fait\s+[eé]couter|mets[\s\-]*moi|mets|met|joue[\s\-]*moi|joue|lance[\s\-]*moi|lance|balance[\s\-]*moi|balance|[eé]coute[rz]?)\s+(?:plut[oô]t\s+)?(.+)$`)
+	reTrailingDevice   = regexp.MustCompile(`(?i)\s+(?:sur\s+(?:mon\s+|le\s+|la\s+)?(?:pc|ordi|enceintes|t[eé]l[eé]?|t[eé]l[eé]phone|mobile|portable|smartphone|android)|s['’]il\s+te\s+pla[iî]t|stp|svp|merci)\s*[.!?]*$`)
+)
+
+// detectDirectMusicPlayIntent deterministically extracts a track/album/artist query from direct
+// play commands and compound stop+play hot-switches (e.g. "ok arrêt et fait moi écouter Songs in
+// the Key of Life (Stevie Wonder)"), avoiding LLM router misses and preventing stop-only capture.
+func detectDirectMusicPlayIntent(input string) (string, bool) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+
+	// Exclude informative questions, compilations/selections (handled by LLM router for multi-track "||"),
+	// downloads, and non-music technical/system launch commands.
+	for _, excluded := range []string{
+		"compilation", "sélection", "selection", "playlist", "play list",
+		"télécharge", "telecharge", "recherche", "serveur", "script", "skill", "brique",
+		"article", "diagnostic", "logs", "audit", "pause", "rappel", "alarme", "minuteur",
+		"à jour", "a jour", "en ligne", "caméra", "camera", "mail", "email", "message",
+		"quels sont", "quel est", "quelle est", "liste des", "parle-moi", "parle moi",
+		"c'est quoi", "qu'est-ce que", "classement", "suivant", "suivante", "précédent", "precedent",
+	} {
+		if strings.Contains(lower, excluded) {
+			return "", false
+		}
+	}
+
+	m := reDirectPlaySwitch.FindStringSubmatch(trimmed)
+	if len(m) < 2 {
+		return "", false
+	}
+	query := strings.TrimSpace(m[1])
+	query = reTrailingDevice.ReplaceAllString(query, "")
+	query = strings.Trim(query, " \t\r\n.,!?;:\"'")
+	if len([]rune(query)) < 2 {
+		return "", false
+	}
+	// Do not hijack pure control words like "lance la lecture" / "mets en pause"
+	if _, isCtrl := detectMediaControlIntent(query); isCtrl {
+		return "", false
+	}
+	lowerQ := strings.ToLower(query)
+	if lowerQ == "la musique" || lowerQ == "de la musique" || lowerQ == "la lecture" || lowerQ == "le son" {
+		return "", false
+	}
+	return query, true
+}
+
+// classifyMediaControlQuery distinguishes exact media transport controls ("stop", "next", "pause",
+// etc.) from real song/artist titles that happen to contain words like "stop", "play", or "passe"
+// (e.g. "Don't Stop Me Now", "Coldplay", "Stop Crying Your Heart Out").
+func classifyMediaControlQuery(query string) (string, bool) {
+	cmd := strings.ToLower(strings.TrimSpace(query))
+	switch cmd {
+	case "play", "pause", "toggle", "next", "previous", "stop", "skip":
+		if cmd == "skip" {
+			return "next", true
+		}
+		return cmd, true
+	}
+	if mapped, ok := detectMediaControlIntent(cmd); ok {
+		return mapped, true
+	}
+	return "", false
+}
+
 func detectMediaControlIntent(input string) (string, bool) {
+	// If the user is asking for a compound hot-switch ("ok arrêt et fait moi écouter Stevie Wonder"),
+	// do NOT trap it as a pure "stop" command — let direct play / media routing reset & play the new track!
+	if _, isPlaySwitch := detectDirectMusicPlayIntent(input); isPlaySwitch {
+		return "", false
+	}
+
 	clean := normalizeFrench(input)
 	if clean == "" {
 		return "", false
@@ -4207,7 +4408,7 @@ func detectMediaControlIntent(input string) (string, bool) {
 		}
 	}
 
-	// Strip polite words/fillers
+	// Strip polite words/fillers (including leading "ok", "bon", "allez", "eh" common in voice)
 	fillers := []string{
 		"s il te plait", "s il vous plait", "stp", "svp", "merci", "pixel",
 	}
@@ -4216,6 +4417,11 @@ func detectMediaControlIntent(input string) (string, bool) {
 		trimmed = strings.TrimSpace(strings.ReplaceAll(trimmed, f, " "))
 	}
 	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	for _, lead := range []string{"ok ", "okay ", "bon ", "allez ", "alors ", "eh ", "he ", "oui "} {
+		if strings.HasPrefix(trimmed, lead) {
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, lead))
+		}
+	}
 
 	// 1. Next / Skip
 	if isNextCommand(trimmed) {
@@ -4350,11 +4556,15 @@ func isPreviousCommand(s string) bool {
 }
 
 func isStopCommand(s string) bool {
-	if s == "stop" || s == "arrête" || s == "arrete" || s == "quitte" || s == "coupe" || s == "silence" ||
+	if s == "stop" || s == "arrête" || s == "arrete" || s == "arrêt" || s == "arret" ||
+		s == "arrete ca" || s == "arrête ça" || s == "arret ca" || s == "coupe ca" || s == "coupe ça" ||
+		s == "stop ca" || s == "stop ça" || s == "arrete tout" || s == "arrête tout" ||
+		s == "quitte" || s == "coupe" || s == "silence" ||
 		s == "tais toi" || s == "tais-toi" || s == "taire" || s == "stoppe" || s == "stop it" {
 		return true
 	}
 	if strings.Contains(s, "arrete la musique") || strings.Contains(s, "arrête la musique") ||
+		strings.Contains(s, "arrete la lecture") || strings.Contains(s, "arrête la lecture") ||
 		strings.Contains(s, "arrete le flux") || strings.Contains(s, "arrête le flux") ||
 		strings.Contains(s, "coupe le flux") || strings.Contains(s, "stop le flux") ||
 		strings.Contains(s, "paraitre le flux") || strings.Contains(s, "paraître le flux") ||
@@ -4363,6 +4573,7 @@ func isStopCommand(s string) bool {
 		strings.Contains(s, "arrete le son") || strings.Contains(s, "arrête le son") ||
 		strings.Contains(s, "arreter le son") || strings.Contains(s, "arrêter le son") ||
 		strings.Contains(s, "coupe la musique") || strings.Contains(s, "coupe le son") ||
+		strings.Contains(s, "coupe la lecture") || strings.Contains(s, "stop la lecture") ||
 		strings.Contains(s, "couper la musique") || strings.Contains(s, "couper le son") ||
 		strings.Contains(s, "stop la musique") || strings.Contains(s, "stop le son") ||
 		strings.Contains(s, "stoppe la musique") || strings.Contains(s, "stoppe le son") ||
@@ -4585,7 +4796,74 @@ func formatBillboardAnnouncement(rank int, title, artist, label string) string {
 	}
 }
 
-var reOpenAudioMixLaunch = regexp.MustCompile(`\b(?:lance(?:r|s)?|mets?|met|fais?|fai|joue(?:r|s)?|genere(?:r)?|cree(?:r)?)\s+(?:moi\s+)?un\s+mix\b`)
+var reOpenAudioMixLaunch = regexp.MustCompile(`\b(?:lance(?:r|s)?|mets?|met|fais?|fai|joue(?:r|s)?|genere(?:r)?|cree(?:r)?)\s+(?:moi\s+)?(?:un|des)\s+mix(?:es)?\b`)
+
+// SupportedOpenAudioTransitions lists all DJ transition modes supported by Pixel's OpenAudio engine.
+var SupportedOpenAudioTransitions = []string{
+	"auto",
+	"drop_in",
+	"crossfade",
+	"stem_echo_out",
+	"loop_tease",
+	"creative_layer",
+	"echo_drop_in",
+}
+
+// IsSupportedOpenAudioTransition reports whether mode is a recognized OpenAudio DJ transition mode.
+func IsSupportedOpenAudioTransition(mode string) bool {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	for _, allowed := range SupportedOpenAudioTransitions {
+		if m == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// DetectOpenAudioTransitionMode extracts an explicit DJ transition mode from a natural request,
+// defaulting to "auto" when none is forced. Specifically recognizes `stem_echo_out` (and French
+// vocal-echo phrasing) for sung verse/chorus endings into rhythmic intros.
+func DetectOpenAudioTransitionMode(input string) string {
+	clean := normalizeFrench(input)
+	if clean == "" {
+		return "auto"
+	}
+	rawLow := strings.ToLower(input)
+	switch {
+	case strings.Contains(rawLow, "stem_echo_out") ||
+		strings.Contains(clean, "stem echo out") ||
+		strings.Contains(clean, "echo vocal") ||
+		strings.Contains(clean, "echo sur la voix") ||
+		strings.Contains(clean, "voix en echo"):
+		return "stem_echo_out"
+	case strings.Contains(rawLow, "loop_tease") || strings.Contains(clean, "loop tease"):
+		return "loop_tease"
+	case strings.Contains(rawLow, "creative_layer") || strings.Contains(clean, "creative layer"):
+		return "creative_layer"
+	case strings.Contains(rawLow, "echo_drop_in") || strings.Contains(clean, "echo drop in"):
+		return "echo_drop_in"
+	case strings.Contains(rawLow, "crossfade"):
+		return "crossfade"
+	case strings.Contains(rawLow, "drop_in") || strings.Contains(clean, "drop in"):
+		return "drop_in"
+	default:
+		return "auto"
+	}
+}
+
+func buildOpenAudioMixSkillArg(input string, targetDevice string) string {
+	parts := []string{"--json", "--director-url", "http://127.0.0.1:8080/api/dj/director/decide"}
+	if targetDevice == "android" {
+		parts = append(parts, "--android")
+	}
+	if mode := DetectOpenAudioTransitionMode(input); mode != "" && mode != "auto" && IsSupportedOpenAudioTransition(mode) {
+		parts = append(parts, "--transition-type", mode)
+	}
+	if strings.TrimSpace(input) != "" {
+		parts = append(parts, input)
+	}
+	return strings.Join(parts, " ")
+}
 
 // detectOpenAudioMixIntent detects requests for a local OpenAudio Pro DJ mix
 // (e.g. "lance un mix avec discoteque-80s", "lance un mix", "fais un mix openaudio").
@@ -4628,8 +4906,14 @@ func detectOpenAudioMixIntent(input string) bool {
 		}
 	}
 
-	if strings.Contains(clean, "un mix avec") || strings.Contains(clean, "mix openaudio") || strings.Contains(clean, "mix open audio") ||
-		strings.Contains(clean, "concierto discoteque") || strings.Contains(clean, "concierto discotheque") {
+	if strings.Contains(clean, "un mix avec") || strings.Contains(clean, "mix court") ||
+		strings.Contains(clean, "mixes courts") || strings.Contains(clean, "mix openaudio") ||
+		strings.Contains(clean, "mix open audio") ||
+		strings.Contains(clean, "concierto discoteque") || strings.Contains(clean, "concierto discotheque") ||
+		strings.Contains(clean, "concierto discotek") || strings.Contains(clean, "concierto discotec") {
+		return true
+	}
+	if startsWithPlay && DetectOpenAudioTransitionMode(input) != "auto" {
 		return true
 	}
 	if reOpenAudioMixLaunch.MatchString(clean) {
@@ -4644,11 +4928,7 @@ func (a *SuperiorAgent) handleOpenAudioMixDirect(ctx context.Context, input stri
 	}
 
 	targetDevice := a.prepareDeviceMediaReset(ctx, input)
-	skillArg := "--json "
-	if targetDevice == "android" {
-		skillArg += "--android "
-	}
-	skillArg += input
+	skillArg := buildOpenAudioMixSkillArg(input, targetDevice)
 
 	result, err := a.skillManager.ExecuteSkill(ctx, "openaudio_dj_mix", skillArg)
 	if err != nil {
@@ -5221,10 +5501,25 @@ func detectTaskQueryIntent(input string) bool {
 	return false
 }
 
-// consolidateAndStoreSearch runs asynchronously to summarize and store a web search result into the LTM.
+// consolidateAndStoreSearch runs asynchronously after the active chat/TTS turn quiets down,
+// preventing concurrent background LLM calls from contending on Qwen4 or evicting its KV cache.
 func (a *SuperiorAgent) consolidateAndStoreSearch(ctx context.Context, query string, knowledge string, source string) {
 	if len(knowledge) > 4000 {
 		knowledge = knowledge[:4000] // Truncate to avoid exploding context for the small LLM
+	}
+
+	parentCtx := ctx
+	if a.sleepManager != nil {
+		parentCtx = a.sleepManager.SharedBackgroundContext()
+		if !a.sleepManager.WaitForQuiet(parentCtx, 45*time.Second) {
+			return // Interrupted by a new user turn: preserve GPU/KV cache for active chat
+		}
+	} else {
+		select {
+		case <-time.After(45 * time.Second):
+		case <-parentCtx.Done():
+			return
+		}
 	}
 
 	prompt := fmt.Sprintf(`Tu es l'Agent de Consolidation de Pixel.
@@ -5241,11 +5536,10 @@ Réponds UNIQUEMENT avec la phrase, rien d'autre.`, query, knowledge)
 		{Role: llm.RoleUser, Content: "Rédige le fait mémorable."},
 	}
 
-	// We use a separate context with a long timeout for the background task
-	bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	bgCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 	defer cancel()
 
-	factSummary, err := a.getBackgroundProvider().Generate(bgCtx, messages)
+	factSummary, err := a.getBackgroundProvider().Generate(llm.WithProfile(bgCtx, llm.ProfileRealtime), messages)
 	if err == nil && factSummary != "" {
 		factSummary = strings.TrimSpace(factSummary)
 		embedding, embErr := a.llmProvider.CreateEmbedding(bgCtx, factSummary)
@@ -5339,11 +5633,25 @@ func detectDocSearchIntent(input string) (bool, string) {
 func detectAuditFormatIntent(input string) (bool, string) {
 	clean := strings.ToLower(input)
 
-	// Keywords indicating audit / format check on published articles
-	hasFormatKeyword := strings.Contains(clean, "format") || strings.Contains(clean, "qualité") || strings.Contains(clean, "relecture") || strings.Contains(clean, "tableau") || strings.Contains(clean, "anomalie") || strings.Contains(clean, "audit")
-	hasPublishedKeyword := strings.Contains(clean, "publié") || strings.Contains(clean, "publie") || strings.Contains(clean, "publication") || strings.Contains(clean, "article") || strings.Contains(clean, "en ligne") || strings.Contains(clean, "existant")
+	// Keywords indicating audit / format check / revision on published articles
+	hasFormatKeyword := strings.Contains(clean, "format") || strings.Contains(clean, "qualité") || strings.Contains(clean, "qualite") ||
+		strings.Contains(clean, "relecture") || strings.Contains(clean, "révision") || strings.Contains(clean, "revision") ||
+		strings.Contains(clean, "tableau") || strings.Contains(clean, "anomalie") || strings.Contains(clean, "audit") ||
+		strings.Contains(clean, "tronqué") || strings.Contains(clean, "tronque") || strings.Contains(clean, "coupé") || strings.Contains(clean, "coupe") ||
+		strings.Contains(clean, "incomplet") || strings.Contains(clean, "conclusion")
+	hasPublishedKeyword := strings.Contains(clean, "publié") || strings.Contains(clean, "publie") || strings.Contains(clean, "publication") ||
+		strings.Contains(clean, "article") || strings.Contains(clean, "en ligne") || strings.Contains(clean, "existant")
 
-	isAuditAction := strings.Contains(clean, "vérifie") || strings.Contains(clean, "verifie") || strings.Contains(clean, "audite") || strings.Contains(clean, "analyse") || strings.Contains(clean, "contrôle") || strings.Contains(clean, "controle") || strings.Contains(clean, "corrige") || strings.Contains(clean, "répare") || strings.Contains(clean, "repare") || strings.Contains(clean, "relecteur")
+	isAuditAction := strings.Contains(clean, "vérifie") || strings.Contains(clean, "verifie") ||
+		strings.Contains(clean, "audite") || strings.Contains(clean, "analyse") ||
+		strings.Contains(clean, "contrôle") || strings.Contains(clean, "controle") ||
+		strings.Contains(clean, "corrige") || strings.Contains(clean, "répare") || strings.Contains(clean, "repare") ||
+		strings.Contains(clean, "révise") || strings.Contains(clean, "revise") ||
+		strings.Contains(clean, "réviser") || strings.Contains(clean, "reviser") ||
+		strings.Contains(clean, "relis") || strings.Contains(clean, "relire") ||
+		strings.Contains(clean, "complète") || strings.Contains(clean, "complete") ||
+		strings.Contains(clean, "compléter") || strings.Contains(clean, "completer") ||
+		strings.Contains(clean, "relecteur")
 
 	directTriggers := []string{
 		"corrige les autres", "vérifie les autres", "verifie les autres",
@@ -5355,6 +5663,14 @@ func detectAuditFormatIntent(input string) (bool, string) {
 		"vérifier les publication", "verifier les publication", "corriger les publication",
 		"corrige la publication", "corrige l'article", "corriger l'article",
 		"vérifie la publication", "vérifie l'article", "verifier l'article",
+		"révise l'article", "revise l'article", "réviser l'article", "reviser l'article",
+		"révise la publication", "revise la publication", "réviser la publication", "reviser la publication",
+		"révise les articles", "revise les articles", "réviser les articles", "reviser les articles",
+		"révise tous les articles", "revise tous les articles", "réviser tous les articles", "reviser tous les articles",
+		"révise les publications", "revise les publications", "réviser les publications", "reviser les publications",
+		"relis l'article", "relire l'article", "relis les articles", "relire les articles",
+		"complète l'article", "complete l'article", "complète les articles", "complete les articles",
+		"articles tronqués", "articles tronques", "publications tronquées", "publications tronquees",
 	}
 	hasDirectTrigger := false
 	for _, dt := range directTriggers {
@@ -5391,10 +5707,24 @@ func detectAuditFormatIntent(input string) (bool, string) {
 			parts := strings.SplitN(input, ":", 2)
 			if len(parts) == 2 {
 				target := strings.TrimSpace(parts[1])
-				target = strings.Trim(target, `"'`)
+				target = strings.Trim(target, `"'?!. `)
 				if len(target) > 3 {
 					return true, target
 				}
+			}
+		}
+		// Extract specific topic/title from phrasing like "révise l'article sur la pop expérimentale"
+		reArticleAbout := regexp.MustCompile(`(?i)(?:l'article|la publication)\s+(?:sur|intitul[ée]e?|concernant)\s+(.+)`)
+		if m := reArticleAbout.FindStringSubmatch(input); len(m) > 1 {
+			target := strings.TrimSpace(strings.TrimRight(m[1], "?!. "))
+			for _, prefix := range []string{"le ", "la ", "les ", "l'", "l’", "un ", "une ", "des ", "du ", "de la ", "de l'", "d'"} {
+				if strings.HasPrefix(strings.ToLower(target), prefix) {
+					target = strings.TrimSpace(target[len(prefix):])
+					break
+				}
+			}
+			if len(target) > 3 {
+				return true, target
 			}
 		}
 
@@ -5719,11 +6049,15 @@ func (a *SuperiorAgent) generateAndScheduleArticle(ctx context.Context, rawTopic
 	}
 
 	var payloadMap map[string]string
-	result, err := llm.GenerateWithContinuation(ctx, a.llmProvider, messages, 6144, func(pass int) {
-		fmt.Printf("[SuperiorAgent] Plafond de tokens atteint (finish_reason=length) : poursuite automatique #%d...\n", pass)
+	result, err := llm.GenerateWithContinuationOptions(llm.WithSlotID(llm.WithProfile(ctx, llm.ProfileDeepAnalytical), llm.SlotBackground), a.llmProvider, messages, llm.DefaultArticleMaxTokens, llm.ContinuationOptions{
+		MaxPasses:    4,
+		IsIncomplete: scheduler.IsArticleHTMLTruncated,
+		OnLengthDetected: func(pass int) {
+			fmt.Printf("[SuperiorAgent] Troncature / plafond de tokens détecté : poursuite automatique #%d...\n", pass)
+		},
 	})
 	if err == nil {
-		title, keywords, content := ParseDelimitedArticle(result)
+		title, category, keywords, content := ParseDelimitedArticleWithCategory(result)
 		if title == "" {
 			title = topic
 		}
@@ -5737,7 +6071,7 @@ func (a *SuperiorAgent) generateAndScheduleArticle(ctx context.Context, rawTopic
 		payloadMap = map[string]string{
 			"title":    title,
 			"content":  content,
-			"category": "Technologies",
+			"category": category,
 			"keywords": keywords,
 		}
 	} else {
@@ -5755,7 +6089,7 @@ func (a *SuperiorAgent) generateAndScheduleArticle(ctx context.Context, rawTopic
 	title := payloadMap["title"]
 	published, errPub := scheduler.LoadPublishedArticles()
 	if errPub == nil && len(published) > 0 {
-		if matchedTitle, tooSimilar := scheduler.IsTopicTooSimilar(ctx, a.llmProvider, title, published); tooSimilar {
+		if matchedTitle, tooSimilar := scheduler.IsTopicTooSimilar(llm.WithSlotID(ctx, llm.SlotBackground), a.llmProvider, title, published); tooSimilar {
 			fmt.Printf("[SuperiorAgent] Annulation de la planification pour le titre généré '%s' : trop similaire à '%s'.\n", title, matchedTitle)
 			return
 		}
@@ -5976,7 +6310,7 @@ CONSIGNES POUR TON MESSAGE :
 		{Role: llm.RoleUser, Content: fmt.Sprintf("Présente-toi et parle à %s.", name)},
 	}
 
-	stream, streamErrs := a.llmProvider.GenerateStream(ctx, messages)
+	stream, streamErrs := a.llmProvider.GenerateStream(llm.WithSlotID(ctx, llm.SlotBackground), messages)
 	for {
 		select {
 		case chunk, ok := <-stream:
@@ -6063,7 +6397,7 @@ CONSIGNES POUR TON MESSAGE :
 		{Role: llm.RoleUser, Content: fmt.Sprintf("Présente-toi et parle à %s.", name)},
 	}
 
-	response, errGen := a.llmProvider.Generate(ctx, messages)
+	response, errGen := a.llmProvider.Generate(llm.WithSlotID(ctx, llm.SlotBackground), messages)
 	if errGen != nil {
 		return prefix + "Enchanté !", nil
 	}
@@ -6143,7 +6477,7 @@ Consignes strictes :
 		messages = append(messages, history[i])
 	}
 
-	resp, err := llm.GenerateWithTokens(ctx, a.llmProvider, messages, 256)
+	resp, err := llm.GenerateWithTokens(llm.WithSlotID(ctx, llm.SlotBackground), a.llmProvider, messages, 256)
 	if err != nil {
 		fmt.Printf("[PlaylistResolver] Erreur lors de la résolution de la playlist : %v\n", err)
 		return ""

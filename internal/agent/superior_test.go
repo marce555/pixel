@@ -2,10 +2,13 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/marce555/pixel/internal/djstudio"
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
 	"github.com/marce555/pixel/internal/scheduler"
@@ -1168,10 +1171,14 @@ func TestDetectOpenAudioMixIntent(t *testing.T) {
 		"lance-moi un mix avec REMIX-80",
 		"lance Concierto Discoteque Hits-Remix",
 		"lance concierto discotheque avec discoteque-80s",
+		"concierto discoteque",
+		"concierto discothèque sur mon smartphone",
 		"lance un mix",
 		"lance-moi un mix",
 		"fais un mix",
 		"mets un mix openaudio",
+		"lance un mix court",
+		"lance des mix courts avec Hits-Remix",
 	}
 	for _, q := range shouldMatch {
 		if !detectOpenAudioMixIntent(q) {
@@ -1196,6 +1203,10 @@ func TestDetectOpenAudioMixIntent(t *testing.T) {
 		}
 	}
 
+	if dev := (&SuperiorAgent{}).resolveTargetDevice("concierto discoteque sur mon smartphone"); dev != "android" {
+		t.Errorf("resolveTargetDevice('concierto discoteque sur mon smartphone') = %q, want android", dev)
+	}
+
 	cases := []struct {
 		in   string
 		want string
@@ -1212,7 +1223,223 @@ func TestDetectOpenAudioMixIntent(t *testing.T) {
 	}
 }
 
+func TestOpenAudioStemEchoOutTransitionSupport(t *testing.T) {
+	if !IsSupportedOpenAudioTransition("stem_echo_out") {
+		t.Fatalf("expected stem_echo_out to be supported")
+	}
+	if IsSupportedOpenAudioTransition("unknown_fx_mode") {
+		t.Fatalf("expected unknown_fx_mode to be rejected")
+	}
+
+	modeCases := []struct {
+		query string
+		want  string
+	}{
+		{"lance un mix avec Hits-Remix en stem_echo_out", "stem_echo_out"},
+		{"fais une transition écho vocal sur Hits-Remix", "stem_echo_out"},
+		{"lance un mix stem echo out", "stem_echo_out"},
+		{"lance un mix avec discoteque-80s", "auto"},
+		{"lance un mix crossfade Hits-Remix", "crossfade"},
+	}
+	for _, tc := range modeCases {
+		if got := DetectOpenAudioTransitionMode(tc.query); got != tc.want {
+			t.Errorf("DetectOpenAudioTransitionMode(%q) = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	if !detectOpenAudioMixIntent("fais une transition stem_echo_out avec Hits-Remix") {
+		t.Errorf("expected detectOpenAudioMixIntent to accept explicit stem_echo_out launch request")
+	}
+	if detectOpenAudioMixIntent("c'est quoi stem_echo_out ?") {
+		t.Errorf("did not expect informational question about stem_echo_out to trigger mix launch")
+	}
+
+	arg := buildOpenAudioMixSkillArg("lance un mix en stem_echo_out", "android")
+	if !strings.Contains(arg, "--android") || !strings.Contains(arg, "--transition-type stem_echo_out") {
+		t.Errorf("unexpected skill arg built for stem_echo_out: %q", arg)
+	}
+}
 
 
 
 
+
+
+type mockDJLLMProvider struct {
+	reply string
+}
+
+func (m *mockDJLLMProvider) Generate(_ context.Context, _ []llm.Message) (string, error) {
+	return m.reply, nil
+}
+
+func (m *mockDJLLMProvider) GenerateStream(_ context.Context, _ []llm.Message) (<-chan string, <-chan error) {
+	ch := make(chan string, 1)
+	errCh := make(chan error, 1)
+	ch <- m.reply
+	close(ch)
+	close(errCh)
+	return ch, errCh
+}
+
+func (m *mockDJLLMProvider) CreateEmbedding(_ context.Context, _ string) ([]float32, error) {
+	return []float32{0.1, 0.2}, nil
+}
+
+func TestPixelOpenAudioDirectorAndLivePilot(t *testing.T) {
+	tmp := t.TempDir()
+	sessDir := filepath.Join(tmp, "aabbcc112233")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	musicDir := filepath.Join(tmp, "Musique")
+	if err := os.MkdirAll(musicDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	songPath := filepath.Join(musicDir, "Desireless - Voyage Voyage.mp3")
+	_ = os.WriteFile(songPath, []byte("MP3"), 0644)
+
+	_ = os.WriteFile(filepath.Join(sessDir, "plan.json"), []byte(`{"session_id":"aabbcc112233","anchor_bpm":122.0}`), 0644)
+	_ = os.WriteFile(filepath.Join(sessDir, "consumed_pos.txt"), []byte("0"), 0644)
+	_ = os.WriteFile(filepath.Join(sessDir, "queue.json"), []byte(`{
+		"rendered_max_idx": 1,
+		"discoteque": false,
+		"short_mix": false,
+		"tracks": [
+			{"index":1,"title":"Self Control","artist":"Laura Branigan","bpm":122.0,"camelot":"8A"},
+			{"index":2,"title":"Cheri Cheri Lady","artist":"Modern Talking","bpm":121.5,"camelot":"8B","transition_note":"stem_echo_out+echo_out","dj_rationale":"Voix active en sortie → Stem Echo Out"}
+		]
+	}`), 0644)
+
+	ag := &SuperiorAgent{
+		fastProvider: &mockDJLLMProvider{
+			reply: `<think>analyse</think>{"transition_type":"stem_echo_out","effect":"echo_out","pace":"medium","target_sync_sec":11.5,"in_bar_offset":0,"allow_jingle":true,"dj_rationale":"Écho vocal calé sur le refrain sortant"}`,
+		},
+	}
+
+	// 1. LLM transition advisor parses JSON cleanly and strips <think> blocks
+	req := djstudio.DirectorDecideRequest{
+		Stage:           "transition",
+		TransitionIndex: 1,
+		CurrentBPM:      122.0,
+		CurrTrack:       djstudio.DirectorTrackSummary{Artist: "Laura Branigan", Title: "Self Control", BPM: 122.0, Camelot: "8A", Energy: 0.72},
+		NextTrack:       &djstudio.DirectorTrackSummary{Artist: "Modern Talking", Title: "Cheri Cheri Lady", BPM: 121.5, Camelot: "8B", Energy: 0.75},
+		Telemetry: &djstudio.DirectorTransitionTelemetry{
+			OutTailSec:    16.0,
+			RhythmicOK:    true,
+			StemEchoOK:    true,
+			OutVocalRatio: 0.45,
+			KickLock:      0.90,
+		},
+	}
+	base := djstudio.EvaluateHeuristicDirector(req)
+	dec, err := ag.DecideOpenAudioTransition(context.Background(), req, base)
+	if err != nil {
+		t.Fatalf("DecideOpenAudioTransition failed: %v", err)
+	}
+	if dec.Source != "pixel_llm" || dec.TransitionType != "stem_echo_out" || !strings.Contains(dec.DJRationale, "Écho vocal") {
+		t.Fatalf("unexpected LLM decision: %+v", dec)
+	}
+
+	// 2. Live pilot intent detection & telemetry inspection
+	if !detectOpenAudioPilotIntentWithBase("quelle transition prépares-tu dans le mix ?", tmp) {
+		t.Errorf("expected pilot status question to match when session is active")
+	}
+	if detectOpenAudioPilotIntentWithBase("lance un mix avec discoteque-80s", tmp) {
+		t.Errorf("did not expect launch mix request to be intercepted by pilot intent")
+	}
+	statusReply := ag.handleOpenAudioPilotWithBase(context.Background(), "analyse le mix en cours", tmp, musicDir)
+	if !strings.Contains(statusReply, "Self Control") || !strings.Contains(statusReply, "Cheri Cheri Lady") || !strings.Contains(statusReply, "Stem Echo Out") {
+		t.Fatalf("unexpected status reply: %s", statusReply)
+	}
+
+	// 3. Live steering command writes director_directive.json + mode_rerender.json
+	steerReply := ag.handleOpenAudioPilotWithBase(context.Background(), "monte l'énergie du mix et fais un loop tease sur la prochaine transition", tmp, musicDir)
+	if !strings.Contains(steerReply, "loop_tease") {
+		t.Fatalf("expected loop_tease confirmation in steerReply, got: %s", steerReply)
+	}
+	if _, err := os.Stat(filepath.Join(sessDir, "director_directive.json")); err != nil {
+		t.Fatalf("expected director_directive.json to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessDir, "mode_rerender.json")); err != nil {
+		t.Fatalf("expected mode_rerender.json to exist: %v", err)
+	}
+
+	// 4. Live track imposition writes override_next.json
+	impReply := ag.handleOpenAudioPilotWithBase(context.Background(), "programme Voyage Voyage ensuite dans le mix", tmp, musicDir)
+	if !strings.Contains(impReply, "Voyage Voyage") {
+		t.Fatalf("expected Voyage Voyage imposition confirmation, got: %s", impReply)
+	}
+	if _, err := os.Stat(filepath.Join(sessDir, "override_next.json")); err != nil {
+		t.Fatalf("expected override_next.json to be created: %v", err)
+	}
+}
+
+func TestDetectAuditFormatIntentRevisionPhrases(t *testing.T) {
+	cases := []struct {
+		input     string
+		wantMatch bool
+		wantMode  string
+	}{
+		{"révise l'article", true, "fix"},
+		{"revise les articles", true, "fix"},
+		{"révise tous les articles tronqués", true, "fix"},
+		{"révise l'article sur la pop expérimentale", true, "pop expérimentale"},
+		{"révise l'article : Stress Financier", true, "Stress Financier"},
+		{"révise l'article \"L'Écho des Fréquences\"", true, "L'Écho des Fréquences"},
+		{"relis les articles publiés sans modifier", true, "audit-only"},
+		{"lance un mix de musique 80s", false, ""},
+	}
+	for _, tc := range cases {
+		gotMatch, gotMode := detectAuditFormatIntent(tc.input)
+		if gotMatch != tc.wantMatch || gotMode != tc.wantMode {
+			t.Errorf("detectAuditFormatIntent(%q) = (%v, %q), want (%v, %q)", tc.input, gotMatch, gotMode, tc.wantMatch, tc.wantMode)
+		}
+	}
+}
+
+func TestBuildSystemPromptPrefixCacheOrderingAndCompaction(t *testing.T) {
+	tmp := t.TempDir()
+	cm := memory.NewCoreMemory(filepath.Join(tmp, "core.json"))
+	cm.SetActiveLLMProfile(llm.ProfileIDQwen4, "http://127.0.0.1:52627/v1", "Qwen4-35B-A3B")
+	cm.AddAutoCorrection("Toujours vérifier les dates.")
+	cm.UpdateVolatileState("VideTest", "")
+	cm.UpdateVolatileState("Ville", "Colombes")
+	longDesc := strings.Repeat("Objectif de recherche détaillé sur la cognition musicale et la phénoménologie de l'écoute ", 10)
+	cm.UpdateDynamicGoals([]memory.DynamicGoal{
+		{
+			ID:          "g1",
+			Description: longDesc,
+			Source:      strings.Repeat("Narration d'origine très verbeuse qui ne doit pas gonfler le prompt système ", 5),
+			Priority:    0.9,
+			Status:      "active",
+		},
+	})
+
+	ag := &SuperiorAgent{coreMemory: cm}
+	prompt := ag.buildSystemPrompt([]llm.Message{{Role: llm.RoleUser, Content: "Salut"}}, "\n\n--- RAG ---\ncontexte du tour")
+
+	idxArch := strings.Index(prompt, "[ARCHITECTURE LOCALE ACTIVE")
+	idxAuto := strings.Index(prompt, "REGLES D'AUTO-CORRECTION ACTIVES")
+	idxGoals := strings.Index(prompt, "TES OBJECTIFS COGNITIFS DYNAMIQUES ACTIFS")
+	idxVol := strings.Index(prompt, "--- ÉTATS VOLATILS ---")
+	idxNow := strings.Index(prompt, "--- INSTANT PRÉSENT ---")
+	idxRag := strings.Index(prompt, "--- RAG ---")
+
+	if idxArch == -1 || idxAuto == -1 || idxGoals == -1 || idxVol == -1 || idxNow == -1 || idxRag == -1 {
+		t.Fatalf("missing expected section(s): arch=%d auto=%d goals=%d vol=%d now=%d rag=%d", idxArch, idxAuto, idxGoals, idxVol, idxNow, idxRag)
+	}
+	if !(idxArch < idxNow && idxAuto < idxNow && idxGoals < idxNow && idxVol < idxNow && idxNow < idxRag) {
+		t.Fatalf("expected all static/session-stable sections BEFORE INSTANT PRÉSENT and RAG AFTER; got arch=%d auto=%d goals=%d vol=%d now=%d rag=%d",
+			idxArch, idxAuto, idxGoals, idxVol, idxNow, idxRag)
+	}
+	if strings.Contains(prompt, "VideTest") {
+		t.Fatalf("empty volatile keys must be omitted from systemPrompt")
+	}
+	if strings.Contains(prompt, "Narration d'origine très verbeuse") {
+		t.Fatalf("verbose dynamic goal Origine essay should be omitted to keep prompt compact")
+	}
+	if !strings.Contains(prompt, "… (Priorité: 0.90)") {
+		t.Fatalf("long dynamic goal description should be truncated cleanly with ellipsis")
+	}
+}

@@ -270,4 +270,18 @@ func TestBibliographicAuditorAgentInjectsSeminalWhenInstitutionalWasDeleted(t *t
 	}
 }
 
+func TestFormatCandidateAuthorsCapitalization(t *testing.T) {
+	got := formatCandidateAuthors([]string{"juslin", "västfjäll", "lévi-strauss"})
+	want := "Juslin, Västfjäll, Lévi-Strauss"
+	if got != want {
+		t.Errorf("formatCandidateAuthors = %q, want %q", got, want)
+	}
+
+	gotMany := formatCandidateAuthors([]string{"large", "jones", "blood", "zatorre"})
+	wantMany := "Large, Jones, Blood et al."
+	if gotMany != wantMany {
+		t.Errorf("formatCandidateAuthors (>3) = %q, want %q", gotMany, wantMany)
+	}
+}
+
 

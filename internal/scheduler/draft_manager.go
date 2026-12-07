@@ -420,6 +420,48 @@ func (m *DraftManager) FindLatestDraftByTitle(title string) (*ArticleDraft, erro
 	return nil, fmt.Errorf("no draft found matching title %q", title)
 }
 
+// FindMostCompleteDraftByTitle searches all drafts matching the given title and returns
+// the one with the richest, non-truncated RawContent (preferring drafts with a conclusion).
+// This prevents a prior truncated audit draft from hiding an earlier intact RawContent.
+func (m *DraftManager) FindMostCompleteDraftByTitle(title string) (*ArticleDraft, error) {
+	drafts, err := m.ListDrafts()
+	if err != nil {
+		return nil, err
+	}
+	cleanTarget := strings.ToLower(strings.TrimSpace(title))
+	if cleanTarget == "" {
+		return nil, fmt.Errorf("empty title")
+	}
+
+	var best *ArticleDraft
+	bestScore := -1
+	for _, d := range drafts {
+		dTitle := strings.ToLower(strings.TrimSpace(d.Title))
+		if dTitle == "" {
+			continue
+		}
+		if dTitle != cleanTarget && !strings.Contains(dTitle, cleanTarget) && !strings.Contains(cleanTarget, dTitle) {
+			continue
+		}
+		rawLen := len(StripHTML(d.RawContent))
+		score := rawLen
+		if HasConclusionSection(d.RawContent) {
+			score += 5000
+		}
+		if IsArticleHTMLTruncated(d.RawContent) {
+			score -= 3000
+		}
+		if best == nil || score > bestScore {
+			best = d
+			bestScore = score
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("no draft found matching title %q", title)
+	}
+	return best, nil
+}
+
 // HasPublishedArticleOnDate checks if any draft was successfully published on the given date (format "YYYY-MM-DD").
 func (m *DraftManager) HasPublishedArticleOnDate(dateStr string) bool {
 	drafts, err := m.ListDrafts(DraftStatusPublished)

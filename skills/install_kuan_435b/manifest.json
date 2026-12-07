@@ -1,0 +1,5 @@
+{
+  "name": "install_kuan_435b",
+  "description": "Installe KUAN 435B, configure ThalamicGate/CoreMemory et lance un test de cohérence.",
+  "router_instructions": "Utilise cette action si l'utilisateur demande d'installer ou de tester KUAN 435B. Mets la requête complète dans query."
+}

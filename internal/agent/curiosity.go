@@ -190,11 +190,15 @@ func (c *CuriosityAgent) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if resourceagent.IsDJStudioActive() {
+					continue
+				}
 				msgs := c.stm.GetMessages()
-				idleDuration := time.Since(c.stm.GetLastActivity())
+				androidMsgs := c.stm.GetMessagesForDevice("android")
+				idleDuration := time.Since(c.stm.GetLastGlobalActivity())
 
-				// Case A: No active conversation in STM (STM is empty or only contains autonomous background reflections)
-				if !hasActiveDialogue(msgs) {
+				// Case A: No active conversation in STM (neither PC nor Android)
+				if !hasActiveDialogue(msgs) && !hasActiveDialogue(androidMsgs) {
 					// Si l'agent doit dormir (nuit), on n'active pas sa curiosité de fond
 					if c.timeAgent.ShouldSleep() {
 						if time.Since(lastSleepLog) > 1*time.Hour {
@@ -208,18 +212,18 @@ func (c *CuriosityAgent) Start(ctx context.Context) {
 					cooldown := c.getThoughtCooldown(idleDuration)
 
 					// Inconscient : Pixel peut générer des pensées / recherches de fond pour nourrir son monde intérieur
-					// (Uniquement si l'utilisateur est réellement inactif depuis plus de 3 minutes, afin d'éviter un faux positif juste après que SleepManager vide la STM)
-					if idleDuration > 3*time.Minute && !c.sleepManager.IsBusy() && (c.scheduler == nil || !c.scheduler.HasActiveTasks()) {
+					// uniquement si l'utilisateur (PC + Android + TTS) est inactif depuis > 5 minutes.
+					if idleDuration > 5*time.Minute && !c.sleepManager.IsBusy() && (c.scheduler == nil || !c.scheduler.HasActiveTasks()) {
 						c.mu.Lock()
 						vb := c.voiceBridge
 						c.mu.Unlock()
-						if vb != nil && c.llmProvider != nil {
+						if vb != nil && c.llmProvider != nil && vb.NeedsRenewal() {
 							bgCtx := ctx
 							if c.sleepManager != nil {
 								bgCtx = c.sleepManager.AcquireBackgroundContext()
 							}
 							vb.MaybeRenewAsync(bgCtx, func(genCtx context.Context, sysPrompt, usrPrompt string) (string, error) {
-								return c.llmProvider.Generate(genCtx, []llm.Message{
+								return c.llmProvider.Generate(llm.WithProfile(genCtx, llm.ProfileRealtime), []llm.Message{
 									{Role: llm.RoleSystem, Content: sysPrompt},
 									{Role: llm.RoleUser, Content: usrPrompt},
 								})
@@ -270,9 +274,17 @@ func (c *CuriosityAgent) Start(ctx context.Context) {
 					continue
 				}
 
-				// Case B: Conversation in progress (STM is not empty)
-				// Check the last message in STM to see who spoke last
-				lastMsg := msgs[len(msgs)-1]
+				// Case B: Conversation in progress (PC or Android STM is active)
+				// Select the most recently active non-empty STM slice so Android-only sessions never panic on empty PC STM.
+				activeMsgs := msgs
+				if len(activeMsgs) == 0 || (len(androidMsgs) > 0 && c.stm.ForDevice("android").GetLastActivity().After(c.stm.GetLastActivity())) {
+					activeMsgs = androidMsgs
+				}
+				if len(activeMsgs) == 0 {
+					continue
+				}
+				// Check the last message in the active STM to see who spoke last
+				lastMsg := activeMsgs[len(activeMsgs)-1]
 				if lastMsg.Role == llm.RoleUser {
 					// The user just spoke or Pixel is currently responding. Reset interpelled and focus on the exchange!
 					c.mu.Lock()
@@ -293,7 +305,7 @@ func (c *CuriosityAgent) Start(ctx context.Context) {
 					if c.timeAgent.ShouldSleep() {
 						continue // Pas d'interpellation la nuit
 					}
-					c.interpellateInterlocuteur(ctx, msgs)
+					c.interpellateInterlocuteur(ctx, activeMsgs)
 					continue
 				}
 
@@ -734,6 +746,10 @@ Réponds UNIQUEMENT avec la phrase, rien d'autre.`, topic, knowledge)
 	log.Println("[CuriosityAgent] Pensée interne vectorisée et intégrée à l'inconscient.")
 
 	if os.Getenv("PIXEL_AUTO_PUBLISH") == "true" {
+		if resourceagent.IsDJStudioActive() {
+			log.Println("[CuriosityAgent] Mode Studio DJ actif : report de la rédaction autonome d'article.")
+			return
+		}
 		if ctx.Err() != nil || (c.stm != nil && hasActiveDialogue(c.stm.GetMessages()) && time.Since(c.stm.GetLastActivity()) < 3*time.Minute) {
 			log.Println("[CuriosityAgent] Conversation utilisateur active détectée : report de la rédaction autonome d'article.")
 			return
@@ -781,11 +797,15 @@ Réponds UNIQUEMENT avec la phrase, rien d'autre.`, topic, knowledge)
 				}
 
 				var payloadMap map[string]string
-				result, err := llm.GenerateWithContinuation(ctx, c.llmProvider, messages, 6144, func(pass int) {
-					fmt.Printf("[CuriosityAgent] Plafond de tokens atteint (finish_reason=length) : poursuite automatique #%d...\n", pass)
+				result, err := llm.GenerateWithContinuationOptions(llm.WithProfile(ctx, llm.ProfileDeepAnalytical), c.llmProvider, messages, llm.DefaultArticleMaxTokens, llm.ContinuationOptions{
+					MaxPasses:    4,
+					IsIncomplete: scheduler.IsArticleHTMLTruncated,
+					OnLengthDetected: func(pass int) {
+						fmt.Printf("[CuriosityAgent] Troncature / plafond de tokens détecté : poursuite automatique #%d...\n", pass)
+					},
 				})
 				if err == nil {
-					title, keywords, content := ParseDelimitedArticle(result)
+					title, category, keywords, content := ParseDelimitedArticleWithCategory(result)
 					if title == "" {
 						title = topic
 					}
@@ -799,7 +819,7 @@ Réponds UNIQUEMENT avec la phrase, rien d'autre.`, topic, knowledge)
 					payloadMap = map[string]string{
 						"title":    title,
 						"content":  content,
-						"category": "Technologies",
+						"category": category,
 						"keywords": keywords,
 					}
 				} else {
@@ -874,7 +894,7 @@ Réponds UNIQUEMENT avec ton auto-questionnement et ta phrase finale de résumé
 		{Role: llm.RoleUser, Content: "Initie ton auto-questionnement autonome et ta spéculation."},
 	}
 
-	reflection, err := c.llmProvider.Generate(ctx, messages)
+	reflection, err := c.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 	if err != nil {
 		fmt.Printf("[CuriosityAgent] Erreur LLM auto-questionnement: %v\n", err)
 		return
@@ -1267,7 +1287,7 @@ Consignes de génération :
 		{Role: llm.RoleUser, Content: "Formule ta pensée en continuité avec votre discussion."},
 	}
 
-	response, err := c.llmProvider.Generate(ctx, synthesisMessages)
+	response, err := c.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), synthesisMessages)
 	if err != nil {
 		fmt.Printf("[CuriosityAgent] Erreur LLM interpellation: %v\n", err)
 		response = fallbackPhrase

@@ -257,3 +257,78 @@ func TestDeduplicateSections(t *testing.T) {
 	}
 }
 
+func TestIsArticleHTMLTruncated(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		truncated bool
+	}{
+		{
+			name:      "complete article",
+			input:     "---TITLE---\nMon Titre\n---KEYWORDS---\nquantum\n---CONTENT---\n<article class=\"blog-article\">\n<p>Intro.</p>\n<h2>Conclusion</h2>\n<p>Synthèse finale.</p>\n</article>",
+			truncated: false,
+		},
+		{
+			name:      "missing closing article tag and unclosed p",
+			input:     "---CONTENT---\n<article class=\"blog-article\">\n<p>Intro.</p>\n<p>Enfin, la recherche anglophone et nord",
+			truncated: true,
+		},
+		{
+			name:      "unclosed pre code tag at EOF",
+			input:     "<article class=\"blog-article\"><p>Intro.</p><pre><code class",
+			truncated: true,
+		},
+		{
+			name:      "dangling heading at end",
+			input:     "<article class=\"blog-article\"><p>Intro.</p><h3>Section sans texte</h3></article>",
+			truncated: true,
+		},
+		{
+			name:      "unclosed table",
+			input:     "<article class=\"blog-article\"><p>Intro.</p><table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1",
+			truncated: true,
+		},
+	}
+
+	for _, tc := range cases {
+		if got := IsArticleHTMLTruncated(tc.input); got != tc.truncated {
+			t.Errorf("%s: IsArticleHTMLTruncated() = %v, want %v", tc.name, got, tc.truncated)
+		}
+	}
+}
+
+func TestRepairAndDeduplicateListItems(t *testing.T) {
+	// Exact Gadamer duplicate unclosed <li> bug observed in draft_20261206
+	broken := `<ul>
+<li>le <strong>préjugé</strong> (<em>Vorurteil</em>) : condition de compréhension ;</li>
+<li>le <strong>cercle herméneutique</strong> : la partie n'est intelligible que par le tout
+<li>le <strong>cercle herméneutique</strong> : la partie n'est intelligible que par le tout, et le tout ne l'est que par les parties ;</li>
+<li>la <strong>fusion d'horizons</strong> : rencontre entre l'œuvre et le récepteur.</li>
+</ul>`
+	fixed := RepairAndDeduplicateListItems(broken)
+	if strings.Count(fixed, "cercle herméneutique") != 1 {
+		t.Fatalf("expected truncated duplicate <li> to be removed, got:\n%s", fixed)
+	}
+	if !strings.Contains(fixed, "et le tout ne l'est que par les parties") {
+		t.Fatalf("expected complete <li> item to be preserved, got:\n%s", fixed)
+	}
+}
+
+func TestInferArticleCategory(t *testing.T) {
+	cases := []struct {
+		title string
+		want  string
+	}{
+		{"Production de sens et herméneutique dans la pop expérimentale", "Culture"},
+		{"Fonte des calottes glaciaires et circulation thermohaline (AMOC)", "Environnement"},
+		{"Déploiement Kubernetes et architecture cloud Linux", "Technologies"},
+		{"L'Impact Psychologique du Stress et du Cortisol sur le Cerveau", "Santé"},
+		{"Biosignatures moléculaires et atmosphère des exoplanètes", "Sciences"},
+	}
+	for _, tc := range cases {
+		if got := InferArticleCategory(tc.title, ""); got != tc.want {
+			t.Errorf("InferArticleCategory(%q) = %q, want %q", tc.title, got, tc.want)
+		}
+	}
+}
+

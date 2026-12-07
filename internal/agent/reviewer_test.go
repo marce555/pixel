@@ -202,3 +202,49 @@ exoplanet atmosphere, spectroscopy
 		t.Errorf("expected article content to be preserved: %s", content)
 	}
 }
+
+func TestReviewerAgentAntiTruncationGuard(t *testing.T) {
+	// Build a full 4000+ char article with a conclusion
+	longBody := strings.Repeat("<p>La circulation thermohaline joue un rôle essentiel dans la régulation climatique planétaire en redistribuant la chaleur des tropiques vers les hautes latitudes grâce aux gradients de température et de salinité.</p>\n", 20)
+	fullRaw := "<article class=\"blog-article\">\n" + longBody + "<h2>Conclusion</h2>\n<p>Les observations océanographiques confirment la nécessité d'un suivi continu.</p>\n</article>"
+
+	// Simulate a truncated reviewer output that drops >70% of the article and loses the conclusion
+	truncatedResp := `---REVIEW_NOTES---
+Audit partiel effectué.
+
+---REVIEWED_TITLE---
+Circulation Thermohaline
+
+---REVIEWED_KEYWORDS---
+ocean climate
+
+---REVIEWED_CONTENT---
+<article class="blog-article">
+<p>La circulation thermohaline joue un rôle essentiel dans la régulation climatique.</p>
+</article>
+`
+	reviewer := NewReviewerAgent(&mockReviewLLMProvider{response: truncatedResp})
+	draft := &scheduler.ArticleDraft{
+		ID:         "test_guard_1",
+		Title:      "Circulation Thermohaline",
+		Topic:      "Océanographie",
+		Category:   "Sciences",
+		Keywords:   "ocean",
+		RawContent: fullRaw,
+		Status:     scheduler.DraftStatusDraft,
+	}
+
+	_, _, content, notes, err := reviewer.Review(context.Background(), draft)
+	if err != nil {
+		t.Fatalf("Review returned unexpected error: %v", err)
+	}
+	if !strings.Contains(notes, "Garde-fou anti-troncature") {
+		t.Errorf("expected anti-truncation safeguard note, got: %q", notes)
+	}
+	if !scheduler.HasConclusionSection(content) {
+		t.Errorf("expected original conclusion to be preserved by safeguard")
+	}
+	if len(scheduler.StripHTML(content)) < 3000 {
+		t.Errorf("expected full article body to be preserved, got %d text chars", len(scheduler.StripHTML(content)))
+	}
+}

@@ -16,9 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/marce555/pixel/internal/agent"
+	"github.com/marce555/pixel/internal/djstudio"
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
 	"github.com/marce555/pixel/internal/resourceagent"
@@ -144,11 +146,26 @@ type Server struct {
 	voiceBridge      *voice.VoiceBridgeManager
 	speakerVerifier  *voice.SpeakerVerifier
 	adaptiveProvider *llm.AdaptiveProvider
+	llmRouter        *llm.LLMRouter
 	npuProvider      *llm.AdaptiveProvider
 	publishProvider  *llm.AdaptiveProvider
 	reviewProvider   *llm.AdaptiveProvider
 	igpuBaseURL      string
 	igpuModel        string
+}
+
+func (s *Server) SetLLMRouter(router *llm.LLMRouter) {
+	s.llmRouter = router
+}
+
+func (s *Server) getLLMRouter() *llm.LLMRouter {
+	if s.llmRouter != nil {
+		return s.llmRouter
+	}
+	if s.adaptiveProvider != nil {
+		return s.adaptiveProvider.GetLocalRouter()
+	}
+	return nil
 }
 
 func (s *Server) SetVoiceBridge(vb *voice.VoiceBridgeManager) {
@@ -280,6 +297,11 @@ func (s *Server) Start(port string) error {
 	mux.HandleFunc("/api/local-models", s.handleLocalModels)
 	mux.HandleFunc("/api/cloud-models", s.handleCloudModels)
 
+	// Admin LLM Hot-Swap & Rollback Routes (protected by authMiddleware)
+	mux.HandleFunc("/api/admin/llm/status", s.handleAdminLLMStatus)
+	mux.HandleFunc("/api/admin/llm/switch", s.handleAdminLLMSwitch)
+	mux.HandleFunc("/api/admin/llm/test", s.handleAdminLLMTest)
+
 	// Local Voice Routes
 	mux.HandleFunc("/api/voice/transcribe", s.handleVoiceTranscribe)
 	mux.HandleFunc("/api/voice/speak", s.handleVoiceSpeak)
@@ -294,6 +316,27 @@ func (s *Server) Start(port string) error {
 	mux.HandleFunc("/api/media/stop", s.handleMediaStop)
 	mux.HandleFunc("/api/media/mix", s.handleMediaMix)
 	mux.HandleFunc("/api/media/live_radio", s.handleLiveRadioMix)
+
+	// Pixel DJ Studio (Mixxx-like interactive console + recording + YouTube upload)
+	djHandler := djstudio.NewHandler("", "", "", "pixel_logo.jpg")
+	djHandler.SetAutoMixLauncher(func(query string) (string, error) {
+		if s.superior == nil {
+			return "", fmt.Errorf("agent supérieur indisponible")
+		}
+		_, _, errChan := s.superior.ProcessInputStreamWithBridge(context.Background(), query, nil)
+		select {
+		case err := <-errChan:
+			if err != nil {
+				return "", err
+			}
+		default:
+		}
+		return "Mix automatique OpenAudio lancé via Pixel.", nil
+	})
+	if s.superior != nil {
+		djHandler.SetDirectorAdvisor(s.superior.DecideOpenAudioTransition)
+	}
+	djHandler.RegisterRoutes(mux)
 
 	if strings.TrimSpace(os.Getenv("PIXEL_API_TOKEN")) != "" {
 		fmt.Println("[Security] Protection par Token activée pour toutes les connexions externes (hors localhost).")
@@ -374,8 +417,8 @@ func extractRequestToken(r *http.Request) string {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Autoriser le téléchargement direct de l'APK et les flux mix signés par jeton de session
-		if r.URL.Path == "/api/apk" || r.URL.Path == "/api/media/mix" || r.URL.Path == "/api/media/live_radio" {
+		// Autoriser le téléchargement direct de l'APK, les flux mix signés et le callback OAuth2 YouTube
+		if r.URL.Path == "/api/apk" || r.URL.Path == "/api/media/mix" || r.URL.Path == "/api/media/live_radio" || r.URL.Path == "/api/dj/youtube/oauth_callback" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -671,11 +714,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		bgCtx := s.sleepManager.AcquireBackgroundContext()
 
 		go func(ctx context.Context) {
-			// Attendre une courte pause de 25 secondes de silence avant de lancer les analyses lourdes
-			// Si l'utilisateur envoie un nouveau message entre-temps, CancelBackgroundTasks() annulera ce contexte immédiatement.
-			select {
-			case <-time.After(25 * time.Second):
-			case <-ctx.Done():
+			// Attendre 45 secondes de vrai calme global (PC + Android + fin de lecture TTS /api/voice/speak)
+			// avant de lancer les analyses de fond, afin de garder les 2 slots KV Qwen4 100% chauds
+			// pendant tout l'échange vocal. Si un nouveau message arrive, CancelBackgroundTasks() annule ctx.
+			if !s.sleepManager.WaitForQuiet(ctx, 45*time.Second) {
 				return
 			}
 
@@ -1063,7 +1105,7 @@ func (c *npuAddressClassifier) ClassifyAddressedToPixel(ctx context.Context, utt
 			Content: `Phrase entendue : "` + utterance + `"`,
 		},
 	}
-	raw, err := c.provider.GenerateWithMaxTokens(ctx, msgs, 12)
+	raw, err := c.provider.GenerateWithMaxTokens(llm.WithProfile(ctx, llm.ProfileRealtime), msgs, 12)
 	if err != nil {
 		return false, err
 	}
@@ -1170,6 +1212,11 @@ func (s *Server) handleVoiceSpeak(w http.ResponseWriter, r *http.Request) {
 	if text == "" || isInternalThought(text) {
 		http.Error(w, "Le paramètre 'text' est requis ou invalide", http.StatusBadRequest)
 		return
+	}
+
+	// Prolonger la fenêtre de dialogue actif pendant la lecture TTS (indispensable en Bluetooth voiture)
+	if devSTM := s.stmForDevice(detectClientDevice(r, "")); devSTM != nil {
+		devSTM.TouchActivity()
 	}
 
 	// Servir immédiatement depuis le pré-cache audio si disponible (latence < 1ms)
@@ -1374,10 +1421,14 @@ func (s *Server) handleLiveRadioMix(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	fmt.Printf("[LiveRadio] Stream démarré session=%s remote=%s\n", filepath.Base(sessionDir), r.RemoteAddr)
+
 	cmdEncode := exec.CommandContext(ctx,
 		"ffmpeg", "-v", "error",
 		"-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "pipe:0",
-		"-c:a", "libmp3lame", "-b:a", "256k", "-flush_packets", "1",
+		"-c:a", "libmp3lame", "-b:a", "256k",
+		"-write_xing", "0", "-id3v2_version", "0",
+		"-flush_packets", "1",
 		"-f", "mp3", "pipe:1",
 	)
 	encodeStdin, errIn := cmdEncode.StdinPipe()
@@ -1406,6 +1457,7 @@ func (s *Server) handleLiveRadioMix(w http.ResponseWriter, r *http.Request) {
 			n, errRead := encodeStdout.Read(buf)
 			if n > 0 {
 				if _, errWrite := w.Write(buf[:n]); errWrite != nil {
+					fmt.Printf("[LiveRadio] Client déconnecté (w.Write) session=%s err=%v\n", filepath.Base(sessionDir), errWrite)
 					cancel()
 					return
 				}
@@ -1424,16 +1476,25 @@ func (s *Server) handleLiveRadioMix(w http.ResponseWriter, r *http.Request) {
 	consumedTmp := filepath.Join(sessionDir, "consumed_pos.txt.tmp")
 	consumedFile := filepath.Join(sessionDir, "consumed_pos.txt")
 
+	const pcmBytesPerSec = 44100 * 2 * 2 // 176,400 bytes/sec (s16le stereo 44.1kHz)
+	const initialBurstPCM = int64(12) * pcmBytesPerSec
+	var totalPCMSent int64
+	var paceAnchor time.Time
+	pcmBuf := make([]byte, 16384)
+	exitReason := "loop_end"
+
 	for idx := 0; ; idx++ {
 		if ctx.Err() != nil {
+			exitReason = fmt.Sprintf("ctx_canceled(%v)", ctx.Err())
 			break
 		}
 		if _, errStop := os.Stat(stopFile); errStop == nil {
+			exitReason = "stop_file"
 			break
 		}
 
 		chunkPath := ""
-		waitDeadline := time.Now().Add(90 * time.Second)
+		waitDeadline := time.Now().Add(180 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if ctx.Err() != nil {
 				break
@@ -1451,18 +1512,31 @@ func (s *Server) handleLiveRadioMix(w http.ResponseWriter, r *http.Request) {
 				}
 				break
 			}
+			if idx >= 1 {
+				ensureLiveRadioWorkerAlive(sessionDir, idx)
+			}
 			select {
 			case <-ctx.Done():
 			case <-time.After(150 * time.Millisecond):
 			}
 		}
 		if chunkPath == "" {
+			if ctx.Err() != nil {
+				exitReason = fmt.Sprintf("ctx_canceled_wait(%v)", ctx.Err())
+			} else if _, errStop := os.Stat(stopFile); errStop == nil {
+				exitReason = "stop_file_wait"
+			} else if _, errDone := os.Stat(doneFile); errDone == nil {
+				exitReason = fmt.Sprintf("done_at_idx_%d", idx)
+			} else {
+				exitReason = fmt.Sprintf("chunk_timeout_idx_%d", idx)
+			}
 			break
 		}
 
 		if errWritePos := os.WriteFile(consumedTmp, []byte(fmt.Sprintf("%d", idx)), 0644); errWritePos == nil {
 			_ = os.Rename(consumedTmp, consumedFile)
 		}
+		fmt.Printf("[LiveRadio] Streaming idx=%d file=%s session=%s\n", idx, filepath.Base(chunkPath), filepath.Base(sessionDir))
 
 		cmdDec := exec.CommandContext(ctx,
 			"ffmpeg", "-v", "error", "-i", chunkPath,
@@ -1470,14 +1544,68 @@ func (s *Server) handleLiveRadioMix(w http.ResponseWriter, r *http.Request) {
 		)
 		decStdout, errDecPipe := cmdDec.StdoutPipe()
 		if errDecPipe != nil {
+			exitReason = fmt.Sprintf("dec_pipe_err_idx_%d(%v)", idx, errDecPipe)
 			break
 		}
 		if errDecStart := cmdDec.Start(); errDecStart != nil {
+			exitReason = fmt.Sprintf("dec_start_err_idx_%d(%v)", idx, errDecStart)
 			break
 		}
-		_, errCopy := io.Copy(encodeStdin, decStdout)
+
+		streamWriteErr := false
+		for {
+			nr, errDecRead := decStdout.Read(pcmBuf)
+			if nr > 0 {
+				if _, errW := encodeStdin.Write(pcmBuf[:nr]); errW != nil {
+					exitReason = fmt.Sprintf("encode_stdin_err_idx_%d(%v)", idx, errW)
+					streamWriteErr = true
+					break
+				}
+				totalPCMSent += int64(nr)
+				if totalPCMSent > initialBurstPCM {
+					if paceAnchor.IsZero() {
+						paceAnchor = time.Now()
+					} else {
+						targetElapsed := time.Duration(float64(totalPCMSent-initialBurstPCM) / float64(pcmBytesPerSec) / 1.08 * float64(time.Second))
+						ahead := targetElapsed - time.Since(paceAnchor)
+						if ahead > 8*time.Millisecond {
+							for ahead > 0 {
+								if _, errStop := os.Stat(stopFile); errStop == nil || ctx.Err() != nil {
+									streamWriteErr = true
+									exitReason = "stopped_during_pace"
+									break
+								}
+								step := ahead
+								if step > 150*time.Millisecond {
+									step = 150 * time.Millisecond
+								}
+								select {
+								case <-ctx.Done():
+									streamWriteErr = true
+									exitReason = fmt.Sprintf("ctx_canceled_pace(%v)", ctx.Err())
+								case <-time.After(step):
+								}
+								if streamWriteErr {
+									break
+								}
+								ahead = targetElapsed - time.Since(paceAnchor)
+							}
+							if streamWriteErr {
+								break
+							}
+						}
+					}
+				}
+			}
+			if errDecRead != nil {
+				if errDecRead != io.EOF {
+					fmt.Printf("[LiveRadio] Erreur lecture PCM idx=%d err=%v\n", idx, errDecRead)
+				}
+				break
+			}
+		}
 		_ = cmdDec.Wait()
-		if errCopy != nil || ctx.Err() != nil {
+		if streamWriteErr || ctx.Err() != nil {
 			break
 		}
 	}
@@ -1485,61 +1613,140 @@ func (s *Server) handleLiveRadioMix(w http.ResponseWriter, r *http.Request) {
 	_ = encodeStdin.Close()
 	<-pumpDone
 	_ = cmdEncode.Wait()
+	fmt.Printf("[LiveRadio] Stream terminé session=%s reason=%s pcm_mb=%.2f\n", filepath.Base(sessionDir), exitReason, float64(totalPCMSent)/(1024*1024))
 }
 
-// handleLocalModels proxies the /v1/models call to the configured local server
-// and returns a plain list of model IDs to the frontend.
+func ensureLiveRadioWorkerAlive(sessionDir string, wantedIdx int) {
+	if _, err := os.Stat(filepath.Join(sessionDir, "stop.txt")); err == nil {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(sessionDir, "plan.json")); err != nil {
+		return
+	}
+	prevTail := filepath.Join(sessionDir, fmt.Sprintf("tail_%03d.npy", wantedIdx-1))
+	if _, err := os.Stat(prevTail); err != nil {
+		return
+	}
+	pidPath := filepath.Join(sessionDir, "worker.pid")
+	if pb, err := os.ReadFile(pidPath); err == nil {
+		if pid, errP := strconv.Atoi(strings.TrimSpace(string(pb))); errP == nil && pid > 1 {
+			if syscall.Kill(pid, 0) == nil {
+				return
+			}
+		}
+	} else if stLog, eL := os.Stat(filepath.Join(sessionDir, "worker.log")); eL == nil && time.Since(stLog.ModTime()) < 15*time.Second {
+		return
+	}
+	lockPath := filepath.Join(sessionDir, "worker_respawn.lock")
+	if st, err := os.Stat(lockPath); err == nil && time.Since(st.ModTime()) < 5*time.Second {
+		return
+	}
+	_ = os.WriteFile(lockPath, []byte(time.Now().Format(time.RFC3339)), 0644)
+
+	pyBin := filepath.Join("skills", "openaudio_dj_mix", "venv", "bin", "python")
+	if _, err := os.Stat(pyBin); err != nil {
+		pyBin = "python3"
+	}
+	workerScript := filepath.Join("skills", "openaudio_dj_mix", "openaudio_mix_worker.py")
+	logFile, errLog := os.OpenFile(filepath.Join(sessionDir, "worker.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	cmd := exec.Command(pyBin, workerScript, sessionDir, "--live-stream", "--resume")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if errLog == nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	if err := cmd.Start(); err == nil && cmd.Process != nil {
+		_ = os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
+		go func() {
+			_ = cmd.Wait()
+			if errLog == nil {
+				_ = logFile.Close()
+			}
+		}()
+	} else if errLog == nil {
+		_ = logFile.Close()
+	}
+}
+
+// handleLocalModels returns the models actually served by the requested local provider
+// (avoiding polluting llama-server dropdowns with the full uninstalled FLM online catalog).
 func (s *Server) handleLocalModels(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Content-Type", "application/json")
 
-	// Try flm list -j first as fallback for flm backend
-	flmBin := "/usr/bin/flm"
-	if _, errStat := os.Stat(flmBin); errStat != nil {
-		flmBin = "/usr/local/bin/flm"
-	}
-	out, errCmd := exec.Command(flmBin, "list", "-j").Output()
-	if errCmd == nil {
-		var flmResp struct {
-			Models []struct {
-				Name string `json:"name"`
-			} `json:"models"`
-		}
-		if err := json.Unmarshal(out, &flmResp); err == nil {
-			ids := make([]string, 0, len(flmResp.Models))
-			for _, m := range flmResp.Models {
-				ids = append(ids, m.Name)
+	providerParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
+	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
+
+	if targetURL == "" {
+		switch providerParam {
+		case "local-qwen4", "qwen4", "qwen4-35b-a3b":
+			targetURL = "http://127.0.0.1:52627/v1"
+		case "local-pixel", "qwen35", "qwen35-9b":
+			targetURL = "http://127.0.0.1:52625/v1"
+		case "local-igpu":
+			targetURL = "http://127.0.0.1:18081/v1"
+		case "local-ollama":
+			targetURL = "http://127.0.0.1:11434/v1"
+		case "local-lm":
+			targetURL = "http://127.0.0.1:1234/v1"
+		default:
+			if router := s.getLLMRouter(); router != nil {
+				targetURL = router.ActiveProfileConfig().BaseURL
+			} else if s.coreMem != nil {
+				targetURL = s.coreMem.GetLLMSettings().LocalBaseURL
 			}
-			json.NewEncoder(w).Encode(map[string][]string{"models": ids})
+		}
+	}
+
+	targetURL = strings.TrimSuffix(targetURL, "/")
+	isQwen4Target := providerParam == "local-qwen4" || providerParam == "qwen4" || strings.Contains(targetURL, "52627")
+	isQwen35Target := providerParam == "local-pixel" || providerParam == "local-igpu" || strings.Contains(targetURL, "52625") || strings.Contains(targetURL, "18081")
+
+	seen := make(map[string]bool)
+	ids := make([]string, 0, 4)
+	addModel := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.EqualFold(id, "default") || seen[id] {
 			return
 		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
 
-	settings := s.coreMem.GetLLMSettings()
-	localURL := strings.TrimSuffix(settings.LocalBaseURL, "/")
-
-	resp, err := http.Get(localURL + "/models")
-	if err != nil {
-		w.Write([]byte(`{"models":[]}`))
-		return
-	}
-	defer resp.Body.Close()
-
-	var raw struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		w.Write([]byte(`{"models":[]}`))
-		return
+	// Put the canonical local model first so dropdowns stay coherent even while the server is offline/switching
+	if isQwen4Target {
+		addModel("qwen4-35b-a3b")
+	} else if isQwen35Target {
+		addModel("qwen3.5:9b")
 	}
 
-	ids := make([]string, 0, len(raw.Data))
-	for _, m := range raw.Data {
-		ids = append(ids, m.ID)
+	// Probe the target server's /v1/models with a short timeout
+	if targetURL != "" {
+		client := &http.Client{Timeout: 2 * time.Second}
+		if resp, err := client.Get(targetURL + "/models"); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var raw struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&raw); err == nil {
+					for _, m := range raw.Data {
+						addModel(m.ID)
+					}
+				}
+			}
+		}
 	}
-	json.NewEncoder(w).Encode(map[string][]string{"models": ids})
+
+	// If no provider was specified and nothing responded, expose the two Pixel local profiles cleanly
+	if len(ids) == 0 {
+		addModel("qwen4-35b-a3b")
+		addModel("qwen3.5:9b")
+	}
+
+	_ = json.NewEncoder(w).Encode(map[string][]string{"models": ids})
 }
 
 func (s *Server) handleCloudModels(w http.ResponseWriter, r *http.Request) {
@@ -1799,4 +2006,122 @@ func (s *Server) handleVoiceBridgeSettings(w http.ResponseWriter, r *http.Reques
 	}
 
 	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handleAdminLLMStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	router := s.getLLMRouter()
+	if router == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "LLMRouter non initialisé"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	status := router.GetStatus(ctx)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(status)
+}
+
+func (s *Server) handleAdminLLMSwitch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	router := s.getLLMRouter()
+	if router == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "LLMRouter non initialisé"})
+		return
+	}
+
+	var req struct {
+		Profile string `json:"profile"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "JSON invalide : " + err.Error()})
+		return
+	}
+
+	req.Profile = strings.TrimSpace(req.Profile)
+	if req.Profile != llm.ProfileIDQwen35 && req.Profile != llm.ProfileIDQwen4 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error": fmt.Sprintf("profil invalide %q : attendu %q ou %q", req.Profile, llm.ProfileIDQwen35, llm.ProfileIDQwen4),
+		})
+		return
+	}
+
+	switchCtx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	defer cancel()
+
+	if err := router.SwitchProfile(switchCtx, req.Profile); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "error",
+			"error":  err.Error(),
+			"state":  router.GetStatus(r.Context()),
+		})
+		return
+	}
+
+	newStatus := router.GetStatus(r.Context())
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":         "ok",
+		"active_profile": newStatus.ActiveProfile,
+		"state":          newStatus,
+	})
+}
+
+func (s *Server) handleAdminLLMTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	router := s.getLLMRouter()
+	if router == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "LLMRouter non initialisé"})
+		return
+	}
+
+	var req struct {
+		ExecutionProfile string `json:"execution_profile"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	execProf := llm.ProfileRealtime
+	switch strings.ToLower(strings.TrimSpace(req.ExecutionProfile)) {
+	case "balanced", "medium":
+		execProf = llm.ProfileBalanced
+	case "analytical", "high":
+		execProf = llm.ProfileAnalytical
+	case "deep_analytical", "xhigh":
+		execProf = llm.ProfileDeepAnalytical
+	}
+
+	testCtx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	res, err := router.TestActiveModel(testCtx, execProf)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
 }

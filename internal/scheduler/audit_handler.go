@@ -225,9 +225,17 @@ func NewAuditAndFixArticlesHandlerWithBibliographicAuditor(broadcaster EventBroa
 			hasMarkdownFormatting := strings.Contains(content, "**") || strings.Contains(content, "* **")
 			hasHeadings := strings.Contains(content, "<h2") || strings.Contains(content, "<h3")
 			trimmed := strings.TrimSpace(content)
-			isTruncated := strings.HasSuffix(trimmed, "<") || strings.HasSuffix(trimmed, "</") || strings.HasSuffix(trimmed, "\\") || strings.HasSuffix(trimmed, "TABLE")
+			isTruncated := IsArticleHTMLTruncated(content) || strings.HasSuffix(trimmed, "<") || strings.HasSuffix(trimmed, "</") || strings.HasSuffix(trimmed, "\\") || strings.HasSuffix(trimmed, "TABLE")
+			hasConclusion := HasConclusionSection(content)
 			hasRawLatex := strings.Contains(content, "$$") || strings.Contains(content, `\propto`)
 			length := len(content)
+			plainLen := len(StripHTML(content))
+
+			// Check whether a more complete original draft exists locally in drafts/
+			var archivedDraft *ArticleDraft
+			if existing, errFind := draftManager.FindMostCompleteDraftByTitle(title); errFind == nil && existing != nil {
+				archivedDraft = existing
+			}
 
 			var issues []string
 			if strings.Contains(extracted.Content, "REVIEW_NOTES") || strings.Contains(extracted.Content, "REVIEWED_") {
@@ -246,7 +254,16 @@ func NewAuditAndFixArticlesHandlerWithBibliographicAuditor(broadcaster EventBroa
 				issues = append(issues, "Absence de balises de titres HTML (<h2>, <h3>)")
 			}
 			if isTruncated {
-				issues = append(issues, "Contenu tronqué en fin d'article (balise '<' ou phrase inachevée)")
+				issues = append(issues, "Contenu tronqué en fin d'article (balise non fermée ou phrase inachevée)")
+			}
+			if plainLen >= 500 && !hasConclusion {
+				issues = append(issues, "Absence de section de conclusion explicite (article probablement tronqué)")
+			}
+			if archivedDraft != nil {
+				rawArchivedLen := len(StripHTML(archivedDraft.RawContent))
+				if rawArchivedLen >= 4000 && rawArchivedLen > int(float64(plainLen)*1.30) {
+					issues = append(issues, fmt.Sprintf("Version en ligne tronquée par rapport au brouillon intégral archivé (%d vs %d car.)", plainLen, rawArchivedLen))
+				}
 			}
 			if hasRawLatex {
 				issues = append(issues, "Formules mathématiques LaTeX ($$) non interprétées")
@@ -329,25 +346,28 @@ func NewAuditAndFixArticlesHandlerWithBibliographicAuditor(broadcaster EventBroa
 			// 4. Correction par le ReviewerAgent et mise en cache
 			task.AppendLog("  🤖 Lancement de la révision par l'Agent Relecteur...")
 
+			sourceContent, canReuseCache, sourceReason := SelectBestAuditSourceContent(content, archivedDraft, isSpecificTarget)
+			if sourceReason != "" {
+				task.AppendLog(fmt.Sprintf("  📦 Source sélectionnée : %s.", sourceReason))
+			}
+
 			var revTitle, revKeywords, revContent, revNotes string
 			var draft *ArticleDraft
-			if !isSpecificTarget {
-				if existing, errFind := draftManager.FindLatestDraftByTitle(title); errFind == nil && existing.ReviewedContent != "" {
-					task.AppendLog(fmt.Sprintf("  ⚡ Réutilisation de la révision en cache (Brouillon %s)...", existing.ID))
-					draft = existing
-					result.DraftID = existing.ID
-					revTitle = existing.Title
-					revKeywords = existing.Keywords
-					revContent = existing.GetEffectiveContent()
-					revNotes = existing.ReviewNotes
-					if existing.FactCheck != nil && existing.FactCheck.Verdict != FactCheckSkipped && existing.FactCheck.Verdict != FactCheckRejected {
-						result.FactCheck = existing.FactCheck
-					}
+			if canReuseCache && archivedDraft != nil {
+				task.AppendLog(fmt.Sprintf("  ⚡ Réutilisation de la révision complète en cache (Brouillon %s)...", archivedDraft.ID))
+				draft = archivedDraft
+				result.DraftID = archivedDraft.ID
+				revTitle = archivedDraft.Title
+				revKeywords = archivedDraft.Keywords
+				revContent = sourceContent
+				revNotes = archivedDraft.ReviewNotes
+				if archivedDraft.FactCheck != nil && archivedDraft.FactCheck.Verdict != FactCheckSkipped && archivedDraft.FactCheck.Verdict != FactCheckRejected {
+					result.FactCheck = archivedDraft.FactCheck
 				}
 			}
 
 			if draft == nil {
-				d, errDraft := draftManager.CreateDraft(title, title, extracted.Category, extracted.Keywords, content)
+				d, errDraft := draftManager.CreateDraft(title, title, extracted.Category, extracted.Keywords, sourceContent)
 				if errDraft != nil {
 					task.AppendLog(fmt.Sprintf("  ⚠️ Échec de création du brouillon : %v", errDraft))
 					continue
@@ -440,7 +460,7 @@ func NewAuditAndFixArticlesHandlerWithBibliographicAuditor(broadcaster EventBroa
 					continue
 				}
 
-				cleanSummary := GenerateExecutiveSummary(revTitle, revContent)
+				cleanSummary := GenerateExecutiveSummaryWithLLM(ctx, provider, revTitle, revContent)
 				sumJSON, _ := json.Marshal(cleanSummary)
 				cleanMeta := GenerateMetaDescription(revTitle, revContent)
 				metaJSON, _ := json.Marshal(cleanMeta)
@@ -790,25 +810,89 @@ func NewAuditAndFixArticlesHandlerWithBibliographicAuditor(broadcaster EventBroa
 	}
 }
 
+// GenerateExecutiveSummaryWithLLM asks the LLM (in fast ProfileRealtime mode) to produce a distinct
+// 1-2 sentence executive summary synthesizing the article without copying the opening sentences of the intro.
+// Falls back to GenerateExecutiveSummary if provider is nil or fails.
+func GenerateExecutiveSummaryWithLLM(ctx context.Context, provider llm.Provider, title, content string) string {
+	if provider != nil {
+		plain := StripHTML(content)
+		excerpt := plain
+		if len([]rune(excerpt)) > 3500 {
+			r := []rune(excerpt)
+			excerpt = string(r[:1800]) + "\n[...]\n" + string(r[len(r)-1700:])
+		}
+		prompt := fmt.Sprintf(`Rédige une synthèse exécutive originale en français (1 à 2 phrases, maximum 260 caractères) pour l'article intitulé "%s".
+RÈGLES STRICTES :
+- Résume la thèse principale et la conclusion sans JAMAIS recopier mot pour mot les premières phrases de l'introduction.
+- Aucun HTML, aucun guillemet d'encadrement, aucun préambule ("Voici la synthèse").
+
+Extrait de l'article :
+%s`, title, excerpt)
+
+		msgs := []llm.Message{
+			{Role: llm.RoleSystem, Content: "Tu es un éditeur qui rédige des synthèses exécutives concises, précises et distinctes de l'introduction."},
+			{Role: llm.RoleUser, Content: prompt},
+		}
+		if res, err := llm.GenerateWithTokens(llm.WithProfile(ctx, llm.ProfileRealtime), provider, msgs, 180); err == nil {
+			clean := strings.TrimSpace(strings.Trim(StripHTML(res), `"'«»`))
+			if len(clean) >= 40 && len(clean) <= 320 {
+				return clean
+			}
+		}
+	}
+	return GenerateExecutiveSummary(title, content)
+}
+
 // GenerateExecutiveSummary produces a concise 1-2 sentence executive summary for AppliYou's summary field,
-// avoiding any reproduction of the introductory paragraph (which causes the "triple chapeau" issue).
+// avoiding any verbatim copy of the opening introduction paragraph (which causes the "triple chapeau" issue).
 func GenerateExecutiveSummary(title, content string) string {
 	if strings.Contains(strings.ToLower(title), "échafaudage") || strings.Contains(strings.ToLower(title), "thermohaline") {
 		return "Cette analyse approfondie examine les mécanismes physiques reliant la fonte des calottes polaires au ralentissement de la circulation thermohaline (AMOC et AABW), en évaluant les seuils critiques de densité saline et les répercussions climatiques planétaires."
 	}
-	plain := StripHTML(content)
+
+	// Prefer the conclusion section so the executive summary never duplicates the opening introduction verbatim.
+	if loc := reConclusionHeading.FindStringIndex(content); loc != nil {
+		conclPlain := StripHTML(content[loc[1]:])
+		if s := firstCompactSentence(conclPlain, 280); s != "" {
+			return s
+		}
+	}
+
+	// Otherwise skip the opening paragraph and take a later analytical sentence if available.
+	paras := rePara.FindAllStringSubmatch(content, -1)
+	if len(paras) >= 3 {
+		for _, p := range paras[1:] {
+			if s := firstCompactSentence(StripHTML(p[1]), 280); s != "" {
+				return s
+			}
+		}
+	}
+
+	if s := firstCompactSentence(StripHTML(content), 280); s != "" {
+		return s
+	}
+	return fmt.Sprintf("Synthèse et analyse approfondie par Pixel : %s.", title)
+}
+
+func firstCompactSentence(plain string, maxLen int) string {
 	sentences := strings.Split(plain, ".")
 	if len(sentences) >= 2 {
 		s1 := strings.TrimSpace(sentences[0])
 		s2 := strings.TrimSpace(sentences[1])
-		if len(s1)+len(s2) < 280 && len(s1) > 20 {
+		if len(s1) > 25 && len(s2) > 15 && len(s1)+len(s2)+3 <= maxLen {
 			return s1 + ". " + s2 + "."
 		}
 	}
-	if len(sentences) > 0 && len(sentences[0]) > 20 {
-		return strings.TrimSpace(sentences[0]) + "."
+	if len(sentences) > 0 {
+		s1 := strings.TrimSpace(sentences[0])
+		if len(s1) > 25 {
+			if len(s1) > maxLen-1 {
+				s1 = s1[:maxLen-4] + "..."
+			}
+			return s1 + "."
+		}
 	}
-	return fmt.Sprintf("Synthèse et analyse approfondie par Pixel : %s.", title)
+	return ""
 }
 
 // GenerateMetaDescription produces an SEO-friendly single-sentence description (<160 chars).
@@ -826,4 +910,42 @@ func GenerateMetaDescription(title, content string) string {
 		return s
 	}
 	return fmt.Sprintf("Analyse et synthèse documentaire : %s", title)
+}
+
+// SelectBestAuditSourceContent chooses the best source HTML to audit/fix for an existing published article.
+// It never reuses a truncated or conclusion-less cached review, and automatically restores an intact
+// archived RawContent from drafts/ whenever the online version on AppliYou was truncated.
+func SelectBestAuditSourceContent(onlineContent string, archived *ArticleDraft, isSpecificTarget bool) (sourceContent string, canReuseCachedReview bool, reason string) {
+	if archived == nil {
+		return onlineContent, false, ""
+	}
+
+	onlineTextLen := len(StripHTML(onlineContent))
+	rawTextLen := len(StripHTML(archived.RawContent))
+
+	// Check whether the archived reviewed/fact-checked version is demonstrably healthy and more complete than online.
+	cachedEff := archived.GetEffectiveContent()
+	cachedTextLen := len(StripHTML(cachedEff))
+	cachedHealthy := strings.TrimSpace(archived.ReviewedContent) != "" &&
+		!IsArticleHTMLTruncated(cachedEff) &&
+		HasConclusionSection(cachedEff) &&
+		(rawTextLen < 2500 || cachedTextLen >= int(float64(rawTextLen)*0.70)) &&
+		cachedTextLen >= int(float64(onlineTextLen)*0.95)
+
+	// Only reuse cached review in global mode if it is healthy AND genuinely improves upon the online version
+	// (e.g. online was truncated or missing conclusion while cache is complete).
+	if !isSpecificTarget && cachedHealthy && (cachedTextLen > int(float64(onlineTextLen)*1.15) || (!HasConclusionSection(onlineContent) && HasConclusionSection(cachedEff))) {
+		return cachedEff, true, fmt.Sprintf("réutilisation de la révision complète en cache (%s : %d car. texte)", archived.ID, cachedTextLen)
+	}
+
+	// If archived RawContent is substantially more complete than onlineContent (or restores a lost conclusion),
+	// restore it so ReviewerAgent re-audits the full article instead of working from a truncated online copy.
+	rawIntact := rawTextLen >= 2500 && !IsArticleHTMLTruncated(archived.RawContent)
+	rawSignificantlyRicher := rawIntact && rawTextLen > int(float64(onlineTextLen)*1.30)
+	rawRestoresConclusion := rawIntact && HasConclusionSection(archived.RawContent) && !HasConclusionSection(onlineContent) && rawTextLen >= onlineTextLen
+	if rawSignificantlyRicher || rawRestoresConclusion {
+		return archived.RawContent, false, fmt.Sprintf("restauration du brouillon intégral d'origine %s (%d car. texte vs %d en ligne)", archived.ID, rawTextLen, onlineTextLen)
+	}
+
+	return onlineContent, false, ""
 }

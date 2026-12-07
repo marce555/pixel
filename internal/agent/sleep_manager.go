@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -15,6 +16,14 @@ import (
 	"github.com/marce555/pixel/internal/resourceagent"
 )
 
+const (
+	// activeConversationGuard prevents full STM consolidation while the user is actively chatting.
+	activeConversationGuard = 2 * time.Minute
+	// minActiveSTMRetention is the minimum number of recent messages always preserved in STM
+	// during active conversation consolidation or emergency fallback trimming.
+	minActiveSTMRetention = 4
+)
+
 // SleepManager handles the memory consolidation process in the background.
 type SleepManager struct {
 	stm           *memory.STM
@@ -25,10 +34,12 @@ type SleepManager struct {
 	llmProvider   llm.Provider
 	selfAwareness *SelfAwarenessAgent
 
-	mu        sync.RWMutex
-	busyCount int
-	bgCtx     context.Context
-	bgCancel  context.CancelFunc
+	mu                  sync.RWMutex
+	busyCount           int
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	backoffUntil        time.Time
+	consecutiveFailures int
 }
 
 func (s *SleepManager) SetSelfAwareness(sa *SelfAwarenessAgent) {
@@ -71,6 +82,12 @@ func (s *SleepManager) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if resourceagent.IsDJStudioActive() {
+					continue
+				}
+				if s.isInBackoff() {
+					continue
+				}
 				// 1. Déclenchement si santé dégradée
 				if !s.resourceAgent.CheckHealth() {
 					log.Println("[SleepManager] Le système requiert une phase de sommeil (Nettoyage matériel)...")
@@ -85,7 +102,7 @@ func (s *SleepManager) Start(ctx context.Context) {
 					continue
 				}
 
-				// 3. Déclenchement si inactivité après le dernier échange (2 minutes de pause)
+				// 3. Déclenchement si inactivité après le dernier échange (15 minutes de pause)
 				lastActive := s.stm.GetLastActivity()
 				msgs := s.stm.GetMessages()
 				if len(msgs) > 0 && time.Since(lastActive) > 15*time.Minute {
@@ -115,12 +132,61 @@ func (s *SleepManager) IsBusy() bool {
 	return s.busyCount > 0
 }
 
-// TriggerSleepCycle summarizes STM and moves it to LTM, then clears STM.
+func (s *SleepManager) isInBackoff() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return time.Now().Before(s.backoffUntil)
+}
+
+func (s *SleepManager) recordConsolidationFailure() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consecutiveFailures++
+	shift := s.consecutiveFailures - 1
+	if shift > 3 {
+		shift = 3
+	}
+	wait := (2 * time.Minute) << shift // 2m, 4m, 8m, 16m max
+	if wait > 15*time.Minute {
+		wait = 15 * time.Minute
+	}
+	s.backoffUntil = time.Now().Add(wait)
+	return wait
+}
+
+func (s *SleepManager) resetConsolidationBackoff() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consecutiveFailures = 0
+	s.backoffUntil = time.Time{}
+}
+
+// TriggerSleepCycle summarizes STM and moves it to LTM, then removes only the consolidated messages.
+// During an active conversation (last activity < 2m), it NEVER consolidates the full STM:
+// only the older half is consolidated while preserving at least the last 4 messages.
 func (s *SleepManager) TriggerSleepCycle(ctx context.Context) {
 	msgs := s.stm.GetMessages()
 	if len(msgs) == 0 {
 		return // Nothing to summarize
 	}
+
+	if time.Since(s.stm.GetLastActivity()) < activeConversationGuard {
+		if len(msgs) <= minActiveSTMRetention {
+			return // Active conversation with small window: keep STM completely intact
+		}
+		half := len(msgs) / 2
+		maxConsolidate := len(msgs) - minActiveSTMRetention
+		if half > maxConsolidate {
+			half = maxConsolidate
+		}
+		if half <= 0 {
+			return
+		}
+		log.Printf("[SleepManager] Conversation active (< %v) : consolidation partielle des %d anciens messages (conservation des %d plus récents).",
+			activeConversationGuard, half, len(msgs)-half)
+		msgs = msgs[:half]
+	}
+
 	s.TriggerSleepCycleForMessages(ctx, msgs)
 }
 
@@ -132,7 +198,9 @@ func (s *SleepManager) TriggerSleepCycleForMessages(ctx context.Context, msgs []
 	log.Println("[SleepManager] Phase de consolidation de la mémoire (Classification)...")
 
 	// 1. Analyser le profil de l'interlocuteur actuel (Nom, Rôle...) pour mise à jour statique
-	s.profiler.AnalyzeAndProfile(ctx, msgs)
+	if s.profiler != nil {
+		s.profiler.AnalyzeAndProfile(ctx, msgs)
+	}
 
 	// 1. Prepare conversation string with truncation to avoid context overflow on tight local NPU/LLM limits
 	var conversation strings.Builder
@@ -182,13 +250,32 @@ Réponds UNIQUEMENT avec un objet JSON strictement valide et bien formé (sans b
 		{Role: llm.RoleUser, Content: conversation.String()},
 	}
 
-	responseJSON, err := s.llmProvider.Generate(ctx, prompt)
+	responseJSON, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileRealtime), prompt)
 	if err != nil {
-		fmt.Printf("[SleepManager] Erreur lors de la génération de la consolidation (récupération d'urgence) : %v\n", err)
-		// Option de secours : on vide la STM pour débloquer l'agent et éviter de boucler indéfiniment
-		s.stm.Clear()
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[SleepManager] Consolidation interrompue (%v). Conservation intégrale de l'historique STM.", err)
+			return
+		}
+		backoff := s.recordConsolidationFailure()
+		fmt.Printf("[SleepManager] Erreur réseau/LLM lors de la consolidation (%v). Pause (backoff) de %v avant nouvelle tentative.\n", err, backoff)
+		// Ne JAMAIS faire s.stm.Clear() : si la STM est saturée, on écarte au maximum les plus anciens
+		// messages en préservant impérativement les 4 derniers messages de la conversation active.
+		if s.stm.IsFull() {
+			current := s.stm.GetMessages()
+			if len(current) > minActiveSTMRetention {
+				trimCount := len(current) / 2
+				if len(current)-trimCount < minActiveSTMRetention {
+					trimCount = len(current) - minActiveSTMRetention
+				}
+				if trimCount > 0 {
+					s.stm.RemoveOldest(trimCount)
+					log.Printf("[SleepManager] STM saturée en mode dégradé : %d anciens messages écartés, %d messages récents conservés.", trimCount, len(current)-trimCount)
+				}
+			}
+		}
 		return
 	}
+	s.resetConsolidationBackoff()
 
 	// Nettoyer la réponse au cas où le modèle renvoie des balises markdown
 	responseJSON = strings.TrimSpace(responseJSON)
@@ -349,14 +436,31 @@ Réponds UNIQUEMENT avec un JSON valide, sans commentaires, de ce format :
 	}
 
 	// 5. Apply importance decay to all memories
-	s.ltm.DecayImportance()
+	if s.ltm != nil {
+		s.ltm.DecayImportance()
+	}
 
 	// 6. Consolidate dynamic goals
-	s.consolidateDynamicGoals(ctx, msgs)
+	if s.coreMemory != nil {
+		s.consolidateDynamicGoals(ctx, msgs)
+	}
 
 	if ctx.Err() == nil {
-		s.stm.RemoveOldest(len(msgs))
-		log.Println("[SleepManager] Phase de sommeil terminée. Mémoire réconciliée, optimisée et souvenirs consolidés retirés de la STM.")
+		// Retirer uniquement le préfixe de la STM correspondant réellement aux messages consolidés
+		// (évite une double suppression lorsque server.go a déjà pré-découpé activeSTM).
+		current := s.stm.GetMessages()
+		removeCount := 0
+		for i := 0; i < len(msgs) && i < len(current); i++ {
+			if current[i].Role == msgs[i].Role && current[i].Content == msgs[i].Content {
+				removeCount++
+			} else {
+				break
+			}
+		}
+		if removeCount > 0 {
+			s.stm.RemoveOldest(removeCount)
+		}
+		log.Printf("[SleepManager] Phase de sommeil terminée. %d souvenirs consolidés retirés de la STM (%d conservés).", removeCount, len(s.stm.GetMessages()))
 	} else {
 		log.Println("[SleepManager] Phase de sommeil annulée. Conservation de l'historique STM intact.")
 	}
@@ -400,7 +504,7 @@ Réponds UNIQUEMENT avec un objet JSON strictement valide du format suivant :
 		{Role: llm.RoleUser, Content: exchangeText},
 	}
 
-	responseJSON, err := s.llmProvider.Generate(ctx, prompt)
+	responseJSON, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileRealtime), prompt)
 	if err != nil {
 		fmt.Printf("[SleepManager] Erreur génération indexation d'échange : %v\n", err)
 		return
@@ -519,7 +623,7 @@ Format exact attendu :
 		{Role: llm.RoleUser, Content: conversation.String()},
 	}
 
-	responseJSON, err := s.llmProvider.Generate(ctx, prompt)
+	responseJSON, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileRealtime), prompt)
 	if err != nil {
 		fmt.Printf("[SleepManager] Erreur métacognition : %v\n", err)
 		return
@@ -690,6 +794,47 @@ func (s *SleepManager) AcquireBackgroundContext() context.Context {
 	return s.bgCtx
 }
 
+// SharedBackgroundContext returns the current cancelable background context (creating one
+// if none exists) WITHOUT canceling sibling post-turn tasks. CancelBackgroundTasks() on a
+// new user chat turn cancels it immediately.
+func (s *SleepManager) SharedBackgroundContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bgCtx == nil || s.bgCtx.Err() != nil {
+		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
+	}
+	return s.bgCtx
+}
+
+// WaitForQuiet waits until at least minQuiet has elapsed since the last global user/TTS activity
+// (across PC and Android), returning false immediately if ctx is canceled by a new user turn.
+func (s *SleepManager) WaitForQuiet(ctx context.Context, minQuiet time.Duration) bool {
+	if minQuiet <= 0 {
+		return ctx.Err() == nil
+	}
+	for {
+		remaining := minQuiet
+		if s != nil && s.stm != nil {
+			elapsed := time.Since(s.stm.GetLastGlobalActivity())
+			if elapsed >= minQuiet {
+				return ctx.Err() == nil
+			}
+			remaining = minQuiet - elapsed
+		}
+		if remaining < 2*time.Second {
+			remaining = 2 * time.Second
+		}
+		select {
+		case <-time.After(remaining):
+			if s == nil || s.stm == nil {
+				return ctx.Err() == nil
+			}
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 // CancelBackgroundTasks immediately cancels any active background consolidation/indexing context
 // to free up the LLM GPU/NPU for the user request.
 func (s *SleepManager) CancelBackgroundTasks() {
@@ -760,7 +905,7 @@ Réponds UNIQUEMENT avec un JSON valide, sans formatage markdown additionnel, so
 		{Role: llm.RoleUser, Content: "Analyse et retourne la liste mise à jour au format JSON."},
 	}
 
-	resp, err := s.llmProvider.Generate(ctx, messages)
+	resp, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 	if err != nil {
 		fmt.Printf("[SleepManager] Erreur génération objectifs dynamiques : %v\n", err)
 		return

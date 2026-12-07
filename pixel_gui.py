@@ -23,9 +23,33 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QSlider, QCheckBox, QSystemTrayIcon, QMenu, QSplitter,
                              QScrollArea, QFrame, QSizePolicy, QMessageBox)
 from PyQt6.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QFile, QIODevice
-from PyQt6.QtGui import QIcon, QAction, QTextCursor, QFont, QColor
+from PyQt6.QtGui import QIcon, QAction, QTextCursor, QFont, QColor, QDesktopServices
 from PyQt6.QtMultimedia import (QAudioSource, QAudioFormat, QMediaDevices, QMediaPlayer, 
                                 QAudioOutput, QSoundEffect)
+
+class LLMRouterActionWorker(QThread):
+    finished = pyqtSignal(bool, dict, str)
+
+    def __init__(self, endpoint, payload, timeout=150):
+        super().__init__()
+        self.endpoint = endpoint
+        self.payload = payload
+        self.timeout = timeout
+
+    def run(self):
+        try:
+            r = requests.post(f"{API_BASE}{self.endpoint}", json=self.payload, timeout=self.timeout)
+            try:
+                data = r.json()
+            except Exception:
+                data = {"error": r.text}
+            if r.status_code == 200:
+                self.finished.emit(True, data, "")
+            else:
+                self.finished.emit(False, data, data.get("error", f"HTTP {r.status_code}"))
+        except Exception as e:
+            self.finished.emit(False, {}, str(e))
+
 
 def control_active_mpv(command):
     """Envoie une commande JSON IPC à toutes les instances mpv actives via /tmp/mpvsocket_*."""
@@ -389,7 +413,7 @@ class TranscribeThread(QThread):
                         f"{API_BASE}/api/voice/transcribe",
                         files=files,
                         headers={"X-Pixel-Device": "pc"},
-                        timeout=15
+                        timeout=45
                     )
                     if r.status_code == 200:
                         data = r.json()
@@ -530,10 +554,11 @@ class RecordReaderThread(QThread):
     finished_signal = pyqtSignal(str) # Emits wav_path
     speech_started_signal = pyqtSignal() # Emits when speech begins for barge-in
     
-    def __init__(self, is_handsfree=False, is_wake_active=False):
+    def __init__(self, is_handsfree=False, is_wake_active=False, is_no_wake=False):
         super().__init__()
         self.is_handsfree = is_handsfree
         self.is_wake_active = is_wake_active
+        self.is_no_wake = is_no_wake
         self.temp_wav_path = os.path.join(tempfile.gettempdir(), f"mic_{int(time.time()*1000)}.wav")
         self.process = None
         self.should_stop = False
@@ -637,19 +662,24 @@ class RecordReaderThread(QThread):
                             else:
                                 silence_dur = now - silence_start_time
                                 speech_dur = (silence_start_time - speech_start_time) * 1000
-                                # Délais de silence réactifs :
-                                if self.is_wake_active:
-                                    # Écoute active : pause naturelle confortable pour formuler la question
-                                    adaptive_delay = 1.10 + (0.35 if speech_dur > 3000 else 0.0)
-                                elif self.is_handsfree:
-                                    # En veille mot-clé court ("Pixel") : coupure rapide à 0.50s
-                                    if speech_dur < 1200:
-                                        adaptive_delay = 0.50
+                                # Délais de silence adaptatifs pour autoriser les questions longues en plusieurs phrases :
+                                # - Mot-clé court seul ("Pixel") en veille wake-word : coupure rapide à 0.55s
+                                # - Questions expliquées en plusieurs phrases : tolère jusqu'à 2.40s de respiration/réflexion
+                                if self.is_wake_active or self.is_no_wake or not self.is_handsfree:
+                                    if speech_dur < 1500:
+                                        adaptive_delay = 1.15
+                                    elif speech_dur < 4500:
+                                        adaptive_delay = 1.85
                                     else:
-                                        adaptive_delay = 1.05 + (0.35 if speech_dur > 3000 else 0.0)
+                                        adaptive_delay = 2.40
                                 else:
-                                    base_delay = 0.85
-                                    adaptive_delay = base_delay + (0.35 if speech_dur > 3000 else 0.0)
+                                    # Veille passive avec mot-clé ("Pixel")
+                                    if speech_dur < 1200:
+                                        adaptive_delay = 0.55
+                                    elif speech_dur < 4500:
+                                        adaptive_delay = 1.65
+                                    else:
+                                        adaptive_delay = 2.20
                                 
                                 if silence_dur > adaptive_delay:
                                     if speech_dur > min_speech_ms:
@@ -677,11 +707,14 @@ class RecordReaderThread(QThread):
                             break
                             
             # Max speech duration safety:
-            # En écoute active (utilisateur pose sa question) : jusqu'à 15s.
-            # En attente du mot-clé / veille passive : max 4.5s (évite de rester bloqué sur la musique des haut-parleurs)
-            max_speech_dur = 15.0 if self.is_wake_active else 4.5
+            # En écoute active, mode sans mot-clé (no_wake) ou mode manuel : jusqu'à 60s pour expliquer une question complète.
+            # En veille passive mot-clé : jusqu'à 25s (permet "Pixel, <question longue>" d'un seul trait).
+            if self.is_wake_active or self.is_no_wake or not self.is_handsfree:
+                max_speech_dur = 60.0
+            else:
+                max_speech_dur = 25.0
             if speech_detected and speech_start_time and (time.time() - speech_start_time > max_speech_dur):
-                print(f"[GUI] Durée max de parole atteinte ({max_speech_dur}s, wake_active={self.is_wake_active})")
+                print(f"[GUI] Durée max de parole atteinte ({max_speech_dur}s, wake_active={self.is_wake_active}, no_wake={self.is_no_wake})")
                 break
                 
         # Terminate subprocess
@@ -1170,7 +1203,18 @@ class MainWindow(QMainWindow):
         chat_title.setStyleSheet("font-size: 1.2em; font-weight: bold; color: #a78bfa;")
         chat_header.addWidget(chat_title)
         chat_header.addStretch()
-        
+
+        # Studio DJ Console button (opens Mixxx-style DJ interface)
+        self.btn_dj_studio = QPushButton("🎛️ Studio DJ")
+        self.btn_dj_studio.setToolTip("Ouvrir la console DJ Studio (style Mixxx)")
+        self.btn_dj_studio.setStyleSheet(
+            "QPushButton { background-color: #164e63; color: #e0f2fe; border: 1px solid #22d3ee; "
+            "border-radius: 6px; padding: 5px 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #0e7490; }"
+        )
+        self.btn_dj_studio.clicked.connect(self.open_dj_studio)
+        chat_header.addWidget(self.btn_dj_studio)
+
         # Speaker toggle button
         self.btn_speaker = QPushButton("🔊 Voix")
         self.btn_speaker.setCheckable(True)
@@ -1511,6 +1555,53 @@ class MainWindow(QMainWindow):
 
         config_layout.addWidget(camera_group)
         
+        # LLM Engine Hot-Swap & Rollback Block (Qwen4-35B-A3B <-> Qwen3.5-9B)
+        rollback_group = QFrame()
+        rollback_group.setObjectName("survieBlock")
+        rb_lay = QVBoxLayout(rollback_group)
+        rb_lay.setSpacing(8)
+
+        rb_header = QHBoxLayout()
+        rb_header.addWidget(QLabel("⚡ MOTEUR LLM & ROLLBACK (QWEN4 ↔ QWEN3.5)"))
+        self.lbl_llm_router_badge = QLabel("Chargement…")
+        self.lbl_llm_router_badge.setStyleSheet("color: #6ee7b7; font-weight: bold;")
+        rb_header.addWidget(self.lbl_llm_router_badge)
+        rb_header.addStretch()
+        btn_rb_refresh = QPushButton("🔄 Actualiser")
+        btn_rb_refresh.clicked.connect(self.fetch_llm_router_status)
+        rb_header.addWidget(btn_rb_refresh)
+        rb_lay.addLayout(rb_header)
+
+        self.lbl_llm_router_backends = QLabel("Qwen4-35B-A3B : … | Qwen3.5-9B : …")
+        self.lbl_llm_router_backends.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        rb_lay.addWidget(self.lbl_llm_router_backends)
+
+        self.lbl_llm_router_mem = QLabel("VRAM : — | RAM : — | Circuit-Breaker : 0/3")
+        self.lbl_llm_router_mem.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        rb_lay.addWidget(self.lbl_llm_router_mem)
+
+        rb_actions = QHBoxLayout()
+        self.btn_llm_router_switch = QPushButton("🚀 Activer Qwen4-35B-A3B")
+        self.btn_llm_router_switch.clicked.connect(self.toggle_llm_router_profile)
+        rb_actions.addWidget(self.btn_llm_router_switch)
+
+        self.cb_llm_test_mode = QComboBox()
+        self.cb_llm_test_mode.addItems(["Temps réel (off)", "Équilibré (medium)", "Analytique (high)"])
+        rb_actions.addWidget(self.cb_llm_test_mode)
+
+        self.btn_llm_router_test = QPushButton("🧪 Tester le modèle actif")
+        self.btn_llm_router_test.clicked.connect(self.test_active_llm_model)
+        rb_actions.addWidget(self.btn_llm_router_test)
+        rb_lay.addLayout(rb_actions)
+
+        self.lbl_llm_router_feedback = QLabel("")
+        self.lbl_llm_router_feedback.setWordWrap(True)
+        self.lbl_llm_router_feedback.setStyleSheet("color: #e2e8f0; font-size: 12px;")
+        self.lbl_llm_router_feedback.setVisible(False)
+        rb_lay.addWidget(self.lbl_llm_router_feedback)
+
+        config_layout.addWidget(rollback_group)
+
         # LLM Settings Block
         llm_group = QFrame()
         llm_group.setObjectName("survieBlock")
@@ -1521,6 +1612,7 @@ class MainWindow(QMainWindow):
         self._provider_items = [
             "🚀 1min.AI (Multi-LLM : GPT-4.1, Claude, DeepSeek...)",
             "🖥️ Pixel dGPU (RTX 5060 :52625)",
+            "⚡ Pixel Qwen4-35B-A3B (Hybride :52627)",
             "🖥️ Pixel iGPU (Radeon 890M :18081)",
             "🖥️ Ollama (port 11434)",
             "🖥️ LM Studio (port 1234)",
@@ -1686,6 +1778,33 @@ class MainWindow(QMainWindow):
                 self.showNormal()
                 self.raise_()
                 self.activateWindow()
+
+    def open_dj_studio(self):
+        dj_url = f"{API_BASE}/dj"
+        profile_dir = os.path.expanduser("~/.config/pixel-dj-chromium")
+        os.makedirs(profile_dir, exist_ok=True)
+        for browser in ("chromium", "google-chrome", "chromium-browser", "brave"):
+            bpath = shutil.which(browser)
+            if bpath:
+                try:
+                    subprocess.Popen(
+                        [
+                            bpath,
+                            f"--user-data-dir={profile_dir}",
+                            f"--app={dj_url}",
+                            "--class=PixelMixGUI",
+                            "--start-fullscreen",
+                            "--start-maximized",
+                            "--autoplay-policy=no-user-gesture-required",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return
+                except Exception:
+                    pass
+        QDesktopServices.openUrl(QUrl(dj_url))
 
     def toggle_voice(self, checked):
         self.voice_enabled = checked
@@ -2111,6 +2230,7 @@ class MainWindow(QMainWindow):
         mapping = {
             "🚀 1min.AI (Multi-LLM : GPT-4.1, Claude, DeepSeek...)": ("onemin", "https://api.1min.ai/openai/v1", True),
             "🖥️ Pixel dGPU (RTX 5060 :52625)": ("local-pixel", "http://127.0.0.1:52625/v1", False),
+            "⚡ Pixel Qwen4-35B-A3B (Hybride :52627)": ("local-qwen4", "http://127.0.0.1:52627/v1", False),
             "🖥️ Pixel iGPU (Radeon 890M :18081)": ("local-igpu", "http://127.0.0.1:18081/v1", False),
             "🖥️ Ollama (port 11434)": ("local-ollama", "http://127.0.0.1:11434/v1", False),
             "🖥️ LM Studio (port 1234)": ("local-lm", "http://127.0.0.1:1234/v1", False),
@@ -2133,6 +2253,8 @@ class MainWindow(QMainWindow):
             return "☁️ Groq"
         if "api.anthropic.com" in u:
             return "☁️ Anthropic"
+        if "52627" in u:
+            return "⚡ Pixel Qwen4-35B-A3B (Hybride :52627)"
         if "18081" in u:
             return "🖥️ Pixel iGPU (Radeon 890M :18081)"
         if "11434" in u:
@@ -2175,26 +2297,52 @@ class MainWindow(QMainWindow):
         if prov_id == "anthropic":
             return ["claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"]
 
-        if not getattr(self, "_cached_local_models", None):
+        if prov_id == "local-qwen4":
+            models = ["qwen4-35b-a3b"]
             try:
-                r = requests.get(f"{API_BASE}/api/local-models", timeout=2)
+                r = requests.get(f"{API_BASE}/api/local-models?provider=local-qwen4", timeout=2)
                 if r.status_code == 200:
-                    self._cached_local_models = r.json().get("models", [])
+                    for m in r.json().get("models", []):
+                        if m and not m.startswith("d3:") and not m.lower().startswith("qwen3") and m not in models:
+                            models.append(m)
             except Exception:
-                self._cached_local_models = []
-        loc = list(self._cached_local_models or [])
-        for m in ["qwen3.5:9b", "qwen3.5:2b"]:
-            if m not in loc:
-                loc.insert(0, m)
+                pass
+            return models
+
+        if prov_id in ("local-pixel", "local-igpu"):
+            models = ["qwen3.5:9b"]
+            try:
+                r = requests.get(f"{API_BASE}/api/local-models?provider={prov_id}", timeout=2)
+                if r.status_code == 200:
+                    for m in r.json().get("models", []):
+                        if m and not m.startswith("d3:") and "qwen4" not in m.lower() and m not in models:
+                            models.append(m)
+            except Exception:
+                pass
+            return models
+
+        loc = []
+        try:
+            r = requests.get(f"{API_BASE}/api/local-models?provider={prov_id}", timeout=2)
+            if r.status_code == 200:
+                loc = [m for m in r.json().get("models", []) if m and not m.startswith("d3:")]
+        except Exception:
+            loc = []
+        if not loc:
+            loc = ["qwen4-35b-a3b", "qwen3.5:9b"]
         return loc
 
     def _on_gui_provider_changed(self, cb_prov, cb_model, target_model=None):
         prov_id, _, _ = self._gui_provider_meta(cb_prov.currentText())
         models = self._get_models_for_provider(prov_id)
         current = target_model if target_model is not None else cb_model.currentText().strip()
+        # Nettoyer les modèles incohérents (ex. d3:edge ou qwen3.5 sur Qwen4)
+        if prov_id == "local-qwen4" and current and (current.startswith("d3:") or current.lower().startswith("qwen3")):
+            current = "qwen4-35b-a3b"
+        elif prov_id in ("local-pixel", "local-igpu") and current and (current.startswith("d3:") or "qwen4" in current.lower()):
+            current = "qwen3.5:9b"
         cb_model.blockSignals(True)
         cb_model.clear()
-        # Si changement interactif de provider (target_model is None) et que l'ancien modèle n'appartient pas au nouveau provider, sélectionner un modèle du nouveau provider
         if target_model is not None and current and current not in models:
             cb_model.addItem(current)
         cb_model.addItems(models)
@@ -2203,7 +2351,6 @@ class MainWindow(QMainWindow):
         elif target_model is not None and current:
             cb_model.setCurrentText(current)
         elif models:
-            # Défaut intelligent selon le rôle si 1min.AI est choisi
             default_mod = models[0]
             if prov_id == "onemin":
                 if cb_model == getattr(self, "cb_code_model", None) and "qwen3.7-max" in models:
@@ -2284,6 +2431,131 @@ class MainWindow(QMainWindow):
                     self._on_gui_provider_changed(cb_p, cb_m, m)
         except Exception as e:
             print(f"[GUI] Erreur fetch llm settings : {e}")
+        self.fetch_llm_router_status()
+
+    def _apply_llm_router_status(self, data):
+        if not isinstance(data, dict):
+            return
+        self._llm_router_state = data
+        active = data.get("active_profile", "qwen35-9b")
+        is_qwen4 = active == "qwen4-35b-a3b"
+        if hasattr(self, "lbl_llm_router_badge"):
+            self.lbl_llm_router_badge.setText("● ACTIF : Qwen4-35B-A3B" if is_qwen4 else "● ACTIF : Qwen3.5-9B")
+            self.lbl_llm_router_badge.setStyleSheet(
+                "color: #34d399; font-weight: bold;" if is_qwen4 else "color: #60a5fa; font-weight: bold;"
+            )
+        profs = data.get("profiles", {}) or {}
+        p4 = profs.get("qwen4-35b-a3b", {}) or {}
+        p35 = profs.get("qwen35-9b", {}) or {}
+        if hasattr(self, "lbl_llm_router_backends"):
+            self.lbl_llm_router_backends.setText(
+                f"Qwen4-35B-A3B : {p4.get('status', 'offline')} ({p4.get('systemd_state', '-')})   |   "
+                f"Qwen3.5-9B : {p35.get('status', 'offline')} ({p35.get('systemd_state', '-')})"
+            )
+        mem = data.get("memory", {}) or {}
+        vram_txt = "n/d"
+        if mem.get("vram_total_mb", 0) > 0:
+            vram_txt = f"{mem['vram_used_mb']/1024:.2f}/{mem['vram_total_mb']/1024:.2f} Go ({mem.get('vram_percent', 0):.0f}%)"
+        ram_txt = "n/d"
+        if mem.get("ram_total_mb", 0) > 0:
+            ram_txt = f"{mem['ram_used_mb']/1024:.1f}/{mem['ram_total_mb']/1024:.1f} Go ({mem.get('ram_percent', 0):.0f}%)"
+        if hasattr(self, "lbl_llm_router_mem"):
+            self.lbl_llm_router_mem.setText(
+                f"VRAM : {vram_txt}  •  RAM : {ram_txt}  •  "
+                f"Circuit-Breaker : {data.get('consecutive_failures', 0)}/{data.get('failure_threshold', 3)}"
+            )
+        if hasattr(self, "btn_llm_router_switch") and not getattr(self, "_llm_router_busy", False):
+            self.btn_llm_router_switch.setEnabled(not data.get("switching", False))
+            if is_qwen4:
+                self.btn_llm_router_switch.setText("⏪ Revenir sur Qwen3.5-9B (Rollback)")
+            else:
+                self.btn_llm_router_switch.setText("🚀 Activer Qwen4-35B-A3B")
+
+    def fetch_llm_router_status(self):
+        try:
+            r = requests.get(f"{API_BASE}/api/admin/llm/status", timeout=3)
+            if r.status_code == 200:
+                self._apply_llm_router_status(r.json())
+        except Exception as e:
+            print(f"[GUI] Erreur fetch llm router status : {e}")
+
+    def toggle_llm_router_profile(self):
+        if getattr(self, "_llm_router_busy", False):
+            return
+        current = (getattr(self, "_llm_router_state", None) or {}).get("active_profile", "qwen35-9b")
+        target = "qwen35-9b" if current == "qwen4-35b-a3b" else "qwen4-35b-a3b"
+        desc = (
+            "Qwen4-35B-A3B (arrête Qwen3.5 pour libérer la VRAM/RAM avant chargement)"
+            if target == "qwen4-35b-a3b"
+            else "Qwen3.5-9B (Rollback — arrête Qwen4 pour libérer la RAM/VRAM)"
+        )
+        ans = QMessageBox.question(
+            self,
+            "Confirmer le basculement LLM",
+            f"Basculer à chaud vers {desc} ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self._llm_router_busy = True
+        self.btn_llm_router_switch.setEnabled(False)
+        self.btn_llm_router_switch.setText("⏳ Basculement mémoire en cours…")
+        self.lbl_llm_router_feedback.setVisible(True)
+        self.lbl_llm_router_feedback.setStyleSheet("color: #fcd34d; font-size: 12px;")
+        self.lbl_llm_router_feedback.setText(f"⏳ Arrêt de l'ancien moteur et chargement de {target}…")
+
+        self._llm_switch_worker = LLMRouterActionWorker("/api/admin/llm/switch", {"profile": target}, timeout=160)
+        self._llm_switch_worker.finished.connect(self._on_llm_switch_finished)
+        self._llm_switch_worker.start()
+
+    def _on_llm_switch_finished(self, ok, data, err):
+        self._llm_router_busy = False
+        if isinstance(data, dict) and data.get("state"):
+            self._apply_llm_router_status(data["state"])
+        else:
+            self.fetch_llm_router_status()
+        self.lbl_llm_router_feedback.setVisible(True)
+        if ok:
+            self.lbl_llm_router_feedback.setStyleSheet("color: #6ee7b7; font-size: 12px;")
+            self.lbl_llm_router_feedback.setText(f"✅ Moteur basculé sur {data.get('active_profile')} (ancien modèle libéré).")
+            self.fetch_llm_settings()
+        else:
+            self.lbl_llm_router_feedback.setStyleSheet("color: #fca5a5; font-size: 12px;")
+            self.lbl_llm_router_feedback.setText(f"❌ Échec du basculement : {err}")
+
+    def test_active_llm_model(self):
+        if getattr(self, "_llm_test_busy", False):
+            return
+        self._llm_test_busy = True
+        self.btn_llm_router_test.setEnabled(False)
+        self.btn_llm_router_test.setText("⏳ Test en cours…")
+        idx = self.cb_llm_test_mode.currentIndex()
+        exec_profile = "analytical" if idx == 2 else ("balanced" if idx == 1 else "realtime")
+        self.lbl_llm_router_feedback.setVisible(True)
+        self.lbl_llm_router_feedback.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        self.lbl_llm_router_feedback.setText(f"🧪 Envoi d'un prompt court ({exec_profile})…")
+
+        self._llm_test_worker = LLMRouterActionWorker("/api/admin/llm/test", {"execution_profile": exec_profile}, timeout=95)
+        self._llm_test_worker.finished.connect(self._on_llm_test_finished)
+        self._llm_test_worker.start()
+
+    def _on_llm_test_finished(self, ok, data, err):
+        self._llm_test_busy = False
+        self.btn_llm_router_test.setEnabled(True)
+        self.btn_llm_router_test.setText("🧪 Tester le modèle actif")
+        self.lbl_llm_router_feedback.setVisible(True)
+        if ok:
+            tps = float(data.get("tokens_per_sec", 0.0))
+            msg = f"✅ [{data.get('profile')} | {data.get('execution_profile')}] {data.get('duration_ms')} ms • {data.get('completion_tokens')} tok • {tps:.1f} tok/s\nRéponse : {data.get('reply', '')}"
+            if data.get("reasoning_preview"):
+                msg += f"\n(Raisonnement isolé : {data['reasoning_preview']})"
+            self.lbl_llm_router_feedback.setStyleSheet("color: #6ee7b7; font-size: 12px;")
+            self.lbl_llm_router_feedback.setText(msg)
+            self.fetch_llm_router_status()
+        else:
+            self.lbl_llm_router_feedback.setStyleSheet("color: #fca5a5; font-size: 12px;")
+            self.lbl_llm_router_feedback.setText(f"❌ Échec du test : {err}")
 
     def save_llm_settings(self):
         main_id, main_url, is_main_cloud = self._gui_provider_meta(self.cb_provider.currentText())
@@ -2935,7 +3207,8 @@ class MainWindow(QMainWindow):
         self._safe_stop_thread("record_thread", 1000)
         self.record_thread = RecordReaderThread(
             is_handsfree=self.continuous_voice,
-            is_wake_active=getattr(self, "is_wake_active", False)
+            is_wake_active=getattr(self, "is_wake_active", False),
+            is_no_wake=getattr(self, "handsfree_no_wake", False)
         )
         self._track_thread(self.record_thread)
         self.record_thread.finished_signal.connect(self.handle_record_finished, Qt.ConnectionType.QueuedConnection)
@@ -3046,7 +3319,7 @@ class MainWindow(QMainWindow):
                         print(f"[GUI] Répétition du mot-clé en écoute active : '{text}' → Prolongation")
                         self.play_ack_sound()
                         self.is_wake_active = True
-                        self.wake_active_timer.start(25000)
+                        self.wake_active_timer.start(45000)
                         self.input_field.setText("")
                         self.input_field.setPlaceholderText("Pixel vous écoute... Posez votre question.")
                         self.btn_mic.setText("🟢")
@@ -3131,7 +3404,7 @@ class MainWindow(QMainWindow):
                     print(f"[GUI] Mot-clé d'éveil reconnu : '{text}' → Activation de l'écoute active (25s)")
                     self.play_ack_sound()
                     self.is_wake_active = True
-                    self.wake_active_timer.start(25000)
+                    self.wake_active_timer.start(45000)
                     self.input_field.setText("")
                     self.input_field.setPlaceholderText("Pixel vous écoute... Posez votre question.")
                     self.btn_mic.setText("🟢")

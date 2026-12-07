@@ -62,6 +62,11 @@
                 </div>
                 
                 <div class="header-actions" style="display: flex; gap: 8px;">
+                    <!-- DJ Studio Console Button -->
+                    <a id="dj-studio-btn" href="/dj" target="_blank" rel="noopener" title="Ouvrir la console DJ Studio (style Mixxx)" style="background: linear-gradient(135deg, rgba(34,211,238,0.16), rgba(168,85,247,0.16)); border: 1px solid rgba(34,211,238,0.4); border-radius: 8px; padding: 0 12px; height: 36px; display: flex; align-items: center; gap: 6px; color: #e0f2fe; text-decoration: none; font-size: 0.82rem; font-weight: 600; transition: all 0.25s;">
+                        <span>🎛️ Studio DJ</span>
+                    </a>
+
                     <!-- Speaker Button (TTS) -->
                     <button id="speaker-btn" class="voice-action-btn" title="Activer/Désactiver la voix de Pixel" style="background: rgba(255,255,255,0.03); border: 1px solid var(--glass-border); border-radius: 8px; width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; color: var(--text-main); cursor: pointer; transition: all 0.3s;">
                         <svg id="speaker-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" style="transition: color 0.3s;">
@@ -273,6 +278,60 @@
                         <!-- Tab: LLM Settings -->
                         <div id="tab-llm" class="tab-pane">
                             <div class="llm-settings-card" style="display: flex; flex-direction: column; gap: 12px; font-size: 0.9em; max-height: 70vh; overflow-y: auto; padding-right: 4px;">
+                                <!-- ── MOTEUR LLM & ROLLBACK (QWEN4 <-> QWEN3.5) ── -->
+                                <div id="llm-rollback-panel" style="background: linear-gradient(135deg, rgba(59,130,246,0.10), rgba(16,185,129,0.08)); border: 1px solid rgba(96,165,250,0.35); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px;">
+                                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                        <div style="display: flex; align-items: center; gap: 8px;">
+                                            <span style="font-size: 1.15em;">⚡</span>
+                                            <strong style="color: #93c5fd; font-size: 0.86em; text-transform: uppercase; letter-spacing: 0.6px;">Moteur LLM &amp; Rollback</strong>
+                                        </div>
+                                        <div style="display: flex; align-items: center; gap: 6px;">
+                                            <span id="llm-active-badge" style="background: rgba(16,185,129,0.2); border: 1px solid rgba(16,185,129,0.45); color: #6ee7b7; padding: 2px 8px; border-radius: 999px; font-size: 0.78em; font-weight: 600;">Chargement…</span>
+                                            <button type="button" id="llm-status-refresh-btn" onclick="pixelLLMRouter.refreshStatus()" title="Rafraîchir l'état des moteurs" style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); color: var(--text-main); padding: 3px 7px; border-radius: 6px; font-size: 0.75em; cursor: pointer;">🔄</button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Statut des deux backends (exclusivité mémoire) -->
+                                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 0.82em;">
+                                        <div id="llm-card-qwen4" style="background: rgba(0,0,0,0.30); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 8px;">
+                                            <div style="display:flex; justify-content:space-between; align-items:center;">
+                                                <strong style="color: #e2e8f0;">Qwen4-35B-A3B</strong>
+                                                <span id="llm-pill-qwen4" style="font-size: 0.85em; color: #94a3b8;">● …</span>
+                                            </div>
+                                            <div id="llm-meta-qwen4" style="color: var(--text-muted); font-size: 0.85em; margin-top: 3px;">Hybride RTX 5060 + 32Go RAM</div>
+                                        </div>
+                                        <div id="llm-card-qwen35" style="background: rgba(0,0,0,0.30); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 8px;">
+                                            <div style="display:flex; justify-content:space-between; align-items:center;">
+                                                <strong style="color: #e2e8f0;">Qwen3.5-9B</strong>
+                                                <span id="llm-pill-qwen35" style="font-size: 0.85em; color: #94a3b8;">● …</span>
+                                            </div>
+                                            <div id="llm-meta-qwen35" style="color: var(--text-muted); font-size: 0.85em; margin-top: 3px;">Secours / Stable (CUDA)</div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Télémétrie Mémoire GPU/RAM & Circuit-Breaker -->
+                                    <div id="llm-memory-strip" style="background: rgba(0,0,0,0.28); border: 1px dashed rgba(255,255,255,0.10); border-radius: 7px; padding: 7px 9px; font-size: 0.78em; color: #cbd5e1; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px;">
+                                        <span id="llm-vram-text">VRAM : —</span>
+                                        <span id="llm-ram-text">RAM : —</span>
+                                        <span id="llm-cb-text">Circuit-Breaker : 0/3</span>
+                                    </div>
+
+                                    <!-- Actions rapides : Bascule / Rollback + Test -->
+                                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                        <button type="button" id="llm-switch-btn" onclick="pixelLLMRouter.toggleProfile()" style="flex: 1.4; min-width: 190px; background: linear-gradient(90deg, #2563eb, #059669); color: #ffffff; border: none; padding: 8px 12px; border-radius: 7px; font-weight: 600; font-size: 0.84em; cursor: pointer;">🚀 Activer Qwen4-35B-A3B</button>
+                                        <button type="button" id="llm-test-btn" onclick="pixelLLMRouter.testActiveModel()" style="flex: 1; min-width: 140px; background: rgba(124,58,237,0.22); border: 1px solid rgba(167,139,250,0.45); color: #e9d5ff; padding: 8px 10px; border-radius: 7px; font-weight: 600; font-size: 0.84em; cursor: pointer;">🧪 Tester le modèle actif</button>
+                                    </div>
+                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 0.78em; color: var(--text-muted);">
+                                        <label for="llm-test-mode">Mode de test raisonnement :</label>
+                                        <select id="llm-test-mode" style="background: rgba(0,0,0,0.45); border: 1px solid var(--glass-border); color: var(--text-main); border-radius: 5px; padding: 3px 8px; font-size: 0.95em;">
+                                            <option value="realtime">Temps réel (reasoning_effort: off)</option>
+                                            <option value="balanced">Équilibré (reasoning_effort: medium)</option>
+                                            <option value="analytical">Analytique (reasoning_effort: high)</option>
+                                        </select>
+                                    </div>
+                                    <div id="llm-action-feedback" style="display: none; background: rgba(0,0,0,0.42); border: 1px solid rgba(148,163,184,0.25); border-radius: 7px; padding: 8px 10px; font-size: 0.80em; color: #e2e8f0; white-space: pre-wrap; line-height: 1.4;"></div>
+                                </div>
+
                                 <h3 style="color: #60a5fa; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 1px; margin: 0 0 2px 0;">🧠 Configuration Multi-LLM & 1min.AI</h3>
 
                                 <!-- ── CLÉ API 1MIN.AI ── -->
@@ -295,6 +354,7 @@
                                             <label style="color:var(--text-muted); font-size:0.78em; display:block; margin-bottom:4px;">Fournisseur</label>
                                             <select id="main-provider" onchange="pixelLLM.onProviderChange('main', this.value)" style="width:100%; background:rgba(0,0,0,0.5); border:1px solid var(--glass-border); padding:7px 10px; border-radius:7px; color:var(--text-main); font-family:inherit; font-size:0.9em; cursor:pointer;">
                                                 <option value="local-pixel">🖥️ Pixel dGPU (RTX 5060 :52625)</option>
+                                                <option value="local-qwen4">⚡ Pixel Qwen4-35B-A3B (Hybride :52627)</option>
                                                 <option value="local-igpu">🖥️ Pixel iGPU (Radeon 890M :18081)</option>
                                                 <option value="onemin">🚀 1min.AI (Multi-LLM : GPT-4.1, Claude, DeepSeek...)</option>
                                                 <option value="local-ollama">🖥️ Ollama (port 11434)</option>
@@ -392,6 +452,7 @@
                                             <select id="code-provider" onchange="pixelLLM.onProviderChange('code', this.value)" style="width:100%; background:rgba(0,0,0,0.5); border:1px solid var(--glass-border); padding:7px 10px; border-radius:7px; color:var(--text-main); font-family:inherit; font-size:0.9em; cursor:pointer;">
                                                 <option value="onemin">🚀 1min.AI (Multi-LLM : Claude Sonnet, GPT-4.1, Codestral...)</option>
                                                 <option value="local-pixel">🖥️ Pixel dGPU (RTX 5060 :52625)</option>
+                                                <option value="local-qwen4">⚡ Pixel Qwen4-35B-A3B (Hybride :52627)</option>
                                                 <option value="local-igpu">🖥️ Pixel iGPU (Radeon 890M :18081)</option>
                                                 <option value="local-ollama">🖥️ Ollama (port 11434)</option>
                                                 <option value="local-lm">🖥️ LM Studio (port 1234)</option>

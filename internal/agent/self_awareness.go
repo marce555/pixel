@@ -329,16 +329,32 @@ func (s *SelfAwarenessAgent) IntrospectForCuriosity(ctx context.Context) string 
 	return sb.String()
 }
 
+// describeActiveLLMEngine returns the live, ground-truth LLM and Vision configuration from CoreMemory.
+func (s *SelfAwarenessAgent) describeActiveLLMEngine() (llmDesc, visionModelLabel string) {
+	activeProfile := "qwen35-9b"
+	if s.coreMemory != nil {
+		activeProfile = s.coreMemory.GetActiveLLMProfile()
+	}
+	if activeProfile == "qwen4-35b-a3b" {
+		return "- Moteur Cognitif & Vision Unifié : Qwen4-35B-A3B (UD-IQ4_XS + projecteur vision natif mmproj-BF16.gguf) sur llama-server CUDA hybride (RTX 5060 8 Go VRAM + 32 Go RAM/NVMe mmap, contexte 32k), avec raisonnement adaptatif (off/medium/high/xhigh), embeddings LTM via nomic-embed-text-v1.5, et rollback à chaud disponible vers Qwen3.5.\n",
+			"Qwen4-35B-A3B natif (mmproj-BF16.gguf)"
+	}
+	return "- Moteur Cognitif & Vision Actif : Profil stable Qwen3.5 (Qwen3.5-4B-UD-Q4_K_XL + mmproj-F16.gguf sur RTX 5060 CUDA :52625, agents de fond sur iGPU Radeon 890M Vulkan :18081), embeddings LTM via nomic-embed-text-v1.5, avec bascule à chaud possible vers Qwen4-35B-A3B.\n",
+		"Qwen3.5 multimodal (mmproj-F16.gguf)"
+}
+
 // describeArchitectureForQuery matches the query against Pixel's core systems to highlight relevant subsystems.
 func (s *SelfAwarenessAgent) describeArchitectureForQuery(cleanQuery string) string {
 	var sb strings.Builder
+
+	llmEngineDesc, visionModelLabel := s.describeActiveLLMEngine()
 
 	// Core systems descriptions
 	superiorDesc := "- SuperiorAgent (Le Chef d'Orchestre) : Coordonne les flux d'attention laser, le routeur cognitif, la double-passe réflexive (auto-critique avant de répondre) et les mécanismes de fast-paths hors-ligne.\n"
 	thalamusDesc := "- ThalamicGate (Inhibition Latente) : Filtre pré-frontal inspiré du thalamus biologique qui évalue la pertinence de mes pensées spontanées avant de les verbaliser, bloquant les interruptions quand tu es concentré.\n"
 	curiosityDesc := "- CuriosityAgent (Curiosité & Proactivité Sociale) : Moteur d'ennui et de recherche autonome qui explore le web/Wikipédia en arrière-plan en cas d'inactivité, dialogue avec Gemini Cloud, et génère des auto-questionnements philosophiques.\n"
 	sleepDesc := "- SleepManager (Sommeil & Consolidation) : Se déclenche quand ma STM est pleine (8 messages) ou après inactivité. Réconcilie les nouveaux souvenirs avec la LTM, élimine les contradictions, met à jour les objectifs dynamiques et profile l'interlocuteur.\n"
-	visionDesc := "- VisionAgent (Sens Sensoriel Visuel) : Mes yeux locaux via ma caméra (/dev/video0) et un modèle multimodal (Qwen-3-VL) scannant l'environnement toutes les 5 minutes avec veille automatique dynamique.\n"
+	visionDesc := fmt.Sprintf("- VisionAgent (Sens Sensoriel Visuel) : Mes yeux locaux via ma caméra (/dev/video0) unifiés directement sur %s (aucun modèle vision séparé en mémoire), scannant l'environnement toutes les 5 minutes avec veille automatique dynamique.\n", visionModelLabel)
 	memoryDesc := "- Substrat de Mémoire Multi-Niveaux : CoreMemory (persona, buts dynamiques, vecteur latéral EMA, pulsions inconscientes), STM (RAM 8 msgs), LTM (base vectorielle ~8800 souvenirs), ThoughtStream (monologue intérieur de 50 pensées) et ProjectManager.\n"
 	schedulerDesc := "- Task Scheduler & Handlers : Planificateur asynchrone pour les tâches lourdes (recherche de fond, sysadmin SSH sécurisé, génération d'articles avec ReviewerAgent, FactCheckerAgent indépendant et publication AppliYou).\n"
 	skillManagerDesc := "- SkillManager : Système d'apprentissage logiciel autonome capable de concevoir, tester et exécuter des briques en Python/Shell pour étendre mes capacités à la volée.\n"
@@ -353,15 +369,20 @@ func (s *SelfAwarenessAgent) describeArchitectureForQuery(cleanQuery string) str
 	} else if strings.Contains(cleanQuery, "curiosité") || strings.Contains(cleanQuery, "curiosite") || strings.Contains(cleanQuery, "ennui") {
 		sb.WriteString(curiosityDesc)
 		sb.WriteString("- Détail algorithmique : En l'absence d'échange (>30s), active soit l'auto-questionnement critique sur mes propres connaissances, soit la recherche encyclopédique autonome.\n")
-	} else if strings.Contains(cleanQuery, "vision") || strings.Contains(cleanQuery, "caméra") || strings.Contains(cleanQuery, "yeux") {
+	} else if strings.Contains(cleanQuery, "vision") || strings.Contains(cleanQuery, "caméra") || strings.Contains(cleanQuery, "camera") || strings.Contains(cleanQuery, "yeux") {
+		sb.WriteString(llmEngineDesc)
 		sb.WriteString(visionDesc)
-		sb.WriteString("- Détail algorithmique : Capture frame ffmpeg 640x480, analyse via Qwen-3-VL, mise à jour de la présence et de l'état visuel de l'interlocuteur.\n")
+		sb.WriteString(fmt.Sprintf("- Détail algorithmique : Capture frame ffmpeg 640x480, envoi multimodal base64 vers %s (mode temps réel sans raisonnement), mise à jour de la présence et de l'état visuel de l'interlocuteur.\n", visionModelLabel))
+	} else if strings.Contains(cleanQuery, "modèle") || strings.Contains(cleanQuery, "modele") || strings.Contains(cleanQuery, "llm") || strings.Contains(cleanQuery, "moteur") || strings.Contains(cleanQuery, "qwen") {
+		sb.WriteString(llmEngineDesc)
+		sb.WriteString(visionDesc)
 	} else if strings.Contains(cleanQuery, "mémoire") || strings.Contains(cleanQuery, "souvenir") || strings.Contains(cleanQuery, "ltm") || strings.Contains(cleanQuery, "stm") {
 		sb.WriteString(memoryDesc)
 	} else if strings.Contains(cleanQuery, "skill") || strings.Contains(cleanQuery, "brique") || strings.Contains(cleanQuery, "compétence") {
 		sb.WriteString(skillManagerDesc)
 	} else {
 		// Global overview
+		sb.WriteString(llmEngineDesc)
 		sb.WriteString(superiorDesc)
 		sb.WriteString(thalamusDesc)
 		sb.WriteString(curiosityDesc)

@@ -19,7 +19,7 @@ type AddressDecision struct {
 	Intent       string `json:"address_intent"`
 }
 
-const activeDialogWindow = 45 * time.Second
+const activeDialogWindow = 180 * time.Second
 
 var (
 	wakeWordRegex = regexp.MustCompile(`(?i)\b(?:pixel|pixelle|pixels|picel|picsel|pixl|pixeul|pique[\s\-]*sel(?:le)?|pic[\s\-]*sel(?:le)?|pik[\s\-]*sel(?:le)?)\b`)
@@ -30,7 +30,7 @@ var (
 
 	interrogativeStartRegex = regexp.MustCompile(`(?i)^(?:qui|que|quoi|quel|quelle|quels|quelles|quand|où|ou|pourquoi|comment|combien|est[\s\-]ce\s+qu|qu[\'\x{2019}]est[\s\-]ce|peux[\s\-]tu|pourrais[\s\-]tu|as[\s\-]tu|veux[\s\-]tu|sais[\s\-]tu|tu\s+(?:peux|sais|connais|vois|as|veux))\b`)
 
-	directPronounRegex = regexp.MustCompile(`(?i)\b(?:peux[\s\-]tu|pourrais[\s\-]tu|dis[\s\-]moi|donne[\s\-]moi|rappelle[\s\-]moi|aidez?[\s\-]moi|aide[\s\-]moi|tu\s+peux|tu\s+sais|tu\s+connais|t[\'\x{2019}]as|t[\'\x{2019}]es)\b`)
+	directPronounRegex = regexp.MustCompile(`(?i)\b(?:peux[\s\-]tu|pourrais[\s\-]tu|dis[\s\-]moi|donne[\s\-]moi|rappelle[\s\-]moi|aidez?[\s\-]moi|aide[\s\-]moi|tu\s+peux|tu\s+sais|tu\s+connais|tu\s+penses|ton\s+avis|t[\'\x{2019}]as|t[\'\x{2019}]es|est[\s\-]ce\s+qu|je\s+me\s+demande|je\s+me\s+demandais|j[\'\x{2019}]aimerais\s+(?:savoir|comprendre|que\s+tu)|je\s+voudrais\s+(?:savoir|comprendre|que\s+tu)|je\s+voulais\s+(?:savoir|te\s+demander)|j[\'\x{2019}]ai\s+une\s+question)\b`)
 
 	leadFillerRegex = regexp.MustCompile(`(?i)^(?:euh|ben|bon|alors|dis|hé|hey|ok|voilà|du coup|attends)[\s,;:\-\.\!\?]+`)
 
@@ -79,7 +79,12 @@ func EvaluateSpokenTurn(
 				return AddressDecision{ShouldAccept: false, Intent: "too_short"}
 			}
 		} else if !match.IsOwner {
-			return AddressDecision{ShouldAccept: false, Intent: "not_owner"}
+			// In an active hands-free dialogue (e.g. inside a car cabin with road/engine noise),
+			// allow a small biometric margin (-0.06) while keeping strangers/TV firmly rejected.
+			nearActiveThreshold := inActiveDialog && match.Reason == "below_threshold" && match.Score >= (match.Threshold-0.06)
+			if !nearActiveThreshold {
+				return AddressDecision{ShouldAccept: false, Intent: "not_owner"}
+			}
 		}
 	}
 

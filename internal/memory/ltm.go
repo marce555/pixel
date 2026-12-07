@@ -201,7 +201,9 @@ func (l *LTM) StoreMemory(ctx context.Context, category, source, title, summary 
 	}
 
 	l.Entries = append(l.Entries, entry)
-	l.Index.AddEntry(len(l.Entries)-1, entry)
+	if l.Index != nil {
+		l.Index.AddEntry(len(l.Entries)-1, entry)
+	}
 
 	fmt.Printf("[LTM] Souvenir enregistré [%s/%s] (%s): %s\n", category, source, title, summary)
 	l.Save()

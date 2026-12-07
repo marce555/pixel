@@ -75,17 +75,18 @@ func FactCheckRequired() bool {
 }
 
 // AppliYouAIEnhanceEnabled reports whether the AppliYou "Améliorer avec l'IA" button should be used.
-// Enabled by default so that Pixel enhances the verified article via 1min.AI + Mistral (summary, SEO meta, tags, formatting)
-// before triggering translations and publication (override with PIXEL_APPLIYOU_AI_ENHANCE=off to disable).
+// Disabled by default because Pixel's own Qwen4 + Reviewer + FactChecker + BibliographicAuditor pipeline
+// already produces verified, complete HTML and distinct SEO summary/meta without risking truncation or
+// hallucinated rewrites on AppliYou's side (set PIXEL_APPLIYOU_AI_ENHANCE=on to re-enable).
 func AppliYouAIEnhanceEnabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("PIXEL_APPLIYOU_AI_ENHANCE")))
 	switch v {
-	case "off", "false", "0":
-		return false
 	case "on", "true", "1":
 		return true
+	case "off", "false", "0":
+		return false
 	}
-	return true
+	return false
 }
 
 func truncateRunes(s string, n int) string {

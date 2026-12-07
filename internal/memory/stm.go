@@ -170,3 +170,36 @@ func (s *STM) GetLastActivity() time.Time {
 	defer s.mu.RUnlock()
 	return s.lastActivity
 }
+
+// TouchActivity refreshes the STM last-activity timestamp (e.g., while TTS is still being
+// streamed/played to a Bluetooth car head-unit) so active dialog follow-ups are not rejected.
+func (s *STM) TouchActivity() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastActivity = time.Now()
+}
+
+// GetLastGlobalActivity returns the most recent activity timestamp across the primary (PC) STM
+// and all isolated device STMs (e.g. Android), preventing background agents from firing while
+// the user is actively chatting from a smartphone.
+func (s *STM) GetLastGlobalActivity() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.mu.RLock()
+	latest := s.lastActivity
+	subs := make([]*STM, 0, len(s.deviceSTMs))
+	for _, sub := range s.deviceSTMs {
+		if sub != nil {
+			subs = append(subs, sub)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, sub := range subs {
+		if t := sub.GetLastActivity(); t.After(latest) {
+			latest = t
+		}
+	}
+	return latest
+}

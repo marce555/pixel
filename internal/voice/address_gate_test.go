@@ -47,6 +47,7 @@ func TestEvaluateSpokenTurn_ModesAndGating(t *testing.T) {
 		"Lance-moi un mix de KDJ",
 		"Tu peux vérifier mes mails ?",
 		"Arrête la musique",
+		"Je me demandais si cette révélation va changer quelque chose dans le débat ou la pratique",
 	} {
 		d := EvaluateSpokenTurn(ctx, phrase, ownerMatch, true, time.Time{}, cls)
 		if !d.ShouldAccept || d.Intent != "direct_request" {
@@ -67,10 +68,18 @@ func TestEvaluateSpokenTurn_ModesAndGating(t *testing.T) {
 		t.Fatalf("expected trivial_backchannel rejection, got %+v", d)
 	}
 
-	// 6. Active dialog follow-up accepted cleanly without wake keyword.
-	recent := time.Now().Add(-15 * time.Second)
+	// 6. Active dialog follow-up accepted cleanly without wake keyword (including after a 2-minute TTS playback
+	// and with slight car-cabin biometric noise drop within -0.06 of threshold).
+	recent := time.Now().Add(-120 * time.Second)
 	if d := EvaluateSpokenTurn(ctx, "Et pour demain matin", ownerMatch, true, recent, cls); !d.ShouldAccept || d.Intent != "active_dialog" {
 		t.Fatalf("expected active_dialog follow-up acceptance, got %+v", d)
+	}
+	carNoiseMatch := SpeakerMatchResult{Available: true, Enrolled: true, IsOwner: false, Score: 0.69, Threshold: 0.74, Reason: "below_threshold"}
+	if d := EvaluateSpokenTurn(ctx, "Et les artistes mythiques de ces années-là", carNoiseMatch, true, recent, cls); !d.ShouldAccept || d.Intent != "active_dialog" {
+		t.Fatalf("expected active_dialog acceptance with small car-noise biometric margin, got %+v", d)
+	}
+	if d := EvaluateSpokenTurn(ctx, "Et les artistes mythiques de ces années-là", strangerMatch, true, recent, cls); d.ShouldAccept || d.Intent != "not_owner" {
+		t.Fatalf("stranger must still be rejected during active dialog, got %+v", d)
 	}
 
 	// 7. Ambiguous 3+ word side-conversation goes to NPU classifier.

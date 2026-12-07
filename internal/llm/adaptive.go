@@ -20,7 +20,9 @@ type AdaptiveProvider struct {
 	cloudModel         string
 	cloudAPIKey        string
 	cloudCooldownUntil time.Time
+	defaultSlotID      *int
 	localProvider      *OpenAICompatibleProvider
+	localRouter        *LLMRouter
 	cloudProvider      *OpenAICompatibleProvider
 }
 
@@ -67,12 +69,27 @@ func NewAdaptiveProvider(activeMode, cloudAPIKey, cloudBaseURL, cloudModel, loca
 		localModel:   localModel,
 	}
 	localEmbed := "nomic-embed-text-v2-moe-GGUF"
-	if strings.Contains(localBaseURL, "52625") || strings.Contains(localBaseURL, "18081") || strings.Contains(localBaseURL, "18082") {
+	if strings.Contains(localBaseURL, "52625") || strings.Contains(localBaseURL, "52627") || strings.Contains(localBaseURL, "18081") || strings.Contains(localBaseURL, "18082") {
 		localEmbed = "embed-gemma:300m"
 	}
 	p.localProvider = NewOpenAICompatibleProvider(localBaseURL, "", localModel, localEmbed)
+	if p.defaultSlotID != nil {
+		p.localProvider.SetDefaultSlotID(*p.defaultSlotID)
+	}
 	p.cloudProvider = NewOpenAICompatibleProvider(cloudBaseURL, cloudAPIKey, cloudModel, "gemini-embedding-2")
 	return p
+}
+
+func (p *AdaptiveProvider) SetLocalRouter(router *LLMRouter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.localRouter = router
+}
+
+func (p *AdaptiveProvider) GetLocalRouter() *LLMRouter {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.localRouter
 }
 
 func (p *AdaptiveProvider) SetLocalFallback(fallbackBaseURL, fallbackModel string) {
@@ -81,6 +98,35 @@ func (p *AdaptiveProvider) SetLocalFallback(fallbackBaseURL, fallbackModel strin
 	if p.localProvider != nil {
 		p.localProvider.SetFallback(fallbackBaseURL, fallbackModel)
 	}
+}
+
+// SetDefaultSlotID pins this AdaptiveProvider's local multi-slot requests (e.g. Qwen4 -np 2)
+// to a specific KV-cache slot via context, without mutating a shared LLMRouter across callers.
+func (p *AdaptiveProvider) SetDefaultSlotID(slotID int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if slotID < 0 {
+		p.defaultSlotID = nil
+		if p.localProvider != nil {
+			p.localProvider.SetDefaultSlotID(-1)
+		}
+		return
+	}
+	s := slotID
+	p.defaultSlotID = &s
+	if p.localProvider != nil {
+		p.localProvider.SetDefaultSlotID(s)
+	}
+}
+
+func (p *AdaptiveProvider) withDefaultSlot(ctx context.Context, slot *int) context.Context {
+	if _, hasSlot := SlotIDFromContext(ctx); hasSlot {
+		return ctx
+	}
+	if slot != nil && *slot >= 0 {
+		return WithSlotID(ctx, *slot)
+	}
+	return ctx
 }
 
 func isLocalEndpoint(baseURL string) bool {
@@ -142,10 +188,13 @@ func (p *AdaptiveProvider) UpdateSettings(activeMode, cloudAPIKey, cloudBaseURL,
 	p.localModel = localModel
 
 	localEmbed := "nomic-embed-text-v2-moe-GGUF"
-	if strings.Contains(localBaseURL, "52625") || strings.Contains(localBaseURL, "18081") || strings.Contains(localBaseURL, "18082") {
+	if strings.Contains(localBaseURL, "52625") || strings.Contains(localBaseURL, "52627") || strings.Contains(localBaseURL, "18081") || strings.Contains(localBaseURL, "18082") {
 		localEmbed = "embed-gemma:300m"
 	}
 	p.localProvider = NewOpenAICompatibleProvider(localBaseURL, "", localModel, localEmbed)
+	if p.defaultSlotID != nil {
+		p.localProvider.SetDefaultSlotID(*p.defaultSlotID)
+	}
 	p.cloudProvider = NewOpenAICompatibleProvider(cloudBaseURL, cloudAPIKey, cloudModel, "gemini-embedding-2")
 	fmt.Printf("[AdaptiveProvider] Config updated: Mode=%s, CloudURL=%s, CloudModel=%s, LocalModel=%s (Embed=%s)\n", activeMode, cloudBaseURL, cloudModel, localModel, localEmbed)
 }
@@ -153,6 +202,9 @@ func (p *AdaptiveProvider) UpdateSettings(activeMode, cloudAPIKey, cloudBaseURL,
 func (p *AdaptiveProvider) SetTemperature(temp float64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.localRouter != nil {
+		p.localRouter.SetTemperature(temp)
+	}
 	if p.localProvider != nil {
 		p.localProvider.SetTemperature(temp)
 	}
@@ -215,7 +267,9 @@ func (p *AdaptiveProvider) GenerateDetailed(ctx context.Context, messages []Mess
 	p.mu.RLock()
 	mode := p.activeMode
 	local := p.localProvider
+	router := p.localRouter
 	cloud := p.cloudProvider
+	defaultSlot := p.defaultSlotID
 	inCooldown := time.Now().Before(p.cloudCooldownUntil)
 	p.mu.RUnlock()
 
@@ -241,16 +295,71 @@ func (p *AdaptiveProvider) GenerateDetailed(ctx context.Context, messages []Mess
 		}
 	}
 
-	return local.GenerateDetailed(ctx, messages, maxTokens)
+	localCtx := p.withDefaultSlot(ctx, defaultSlot)
+	if router != nil {
+		return router.GenerateDetailed(localCtx, messages, maxTokens)
+	}
+	return local.GenerateDetailed(localCtx, messages, maxTokens)
+}
+
+// GenerateVision routes multimodal vision requests to the active local LLMRouter (or local OpenAI provider).
+func (p *AdaptiveProvider) GenerateVision(ctx context.Context, prompt string, imageDataURL string, maxTokens int) (string, error) {
+	p.mu.RLock()
+	router := p.localRouter
+	local := p.localProvider
+	p.mu.RUnlock()
+
+	if router != nil {
+		return router.GenerateVision(ctx, prompt, imageDataURL, maxTokens)
+	}
+	if local != nil {
+		return local.GenerateVision(ctx, prompt, imageDataURL, maxTokens)
+	}
+	return "", fmt.Errorf("no vision-capable local provider configured")
+}
+
+// GenerateWithTools routes function-calling requests to the active cloud/local backend.
+func (p *AdaptiveProvider) GenerateWithTools(ctx context.Context, messages []Message, tools []Tool, toolChoice any, maxTokens int) (GenerationResult, error) {
+	p.mu.RLock()
+	mode := p.activeMode
+	local := p.localProvider
+	router := p.localRouter
+	cloud := p.cloudProvider
+	defaultSlot := p.defaultSlotID
+	inCooldown := time.Now().Before(p.cloudCooldownUntil)
+	p.mu.RUnlock()
+
+	if !inCooldown && (mode == "cloud" || mode == "auto" || mode == "adaptive") && cloud.APIKey != "" {
+		res, err := cloud.GenerateWithTools(ctx, messages, tools, toolChoice, maxTokens)
+		if err == nil {
+			return res, nil
+		}
+		p.handleCloudError(err)
+	}
+	localCtx := p.withDefaultSlot(ctx, defaultSlot)
+	if router != nil {
+		return router.GenerateWithTools(localCtx, messages, tools, toolChoice, maxTokens)
+	}
+	return local.GenerateWithTools(localCtx, messages, tools, toolChoice, maxTokens)
 }
 
 func (p *AdaptiveProvider) GenerateStream(ctx context.Context, messages []Message) (<-chan string, <-chan error) {
 	p.mu.RLock()
 	mode := p.activeMode
 	local := p.localProvider
+	router := p.localRouter
 	cloud := p.cloudProvider
+	defaultSlot := p.defaultSlotID
 	inCooldown := time.Now().Before(p.cloudCooldownUntil)
 	p.mu.RUnlock()
+
+	localStream := func(sctx context.Context) (<-chan string, <-chan error) {
+		sctx = p.withDefaultSlot(sctx, defaultSlot)
+		if router != nil {
+			return router.GenerateStream(sctx, messages)
+		}
+		return local.GenerateStream(sctx, messages)
+	}
 
 	if !inCooldown && (mode == "cloud" || mode == "auto" || mode == "adaptive") && cloud.APIKey != "" {
 		outChan := make(chan string, 100)
@@ -285,7 +394,7 @@ func (p *AdaptiveProvider) GenerateStream(ctx context.Context, messages []Messag
 			}
 
 			// Fallback to local stream
-			localOut, localErr := local.GenerateStream(ctx, messages)
+			localOut, localErr := localStream(ctx)
 			for {
 				select {
 				case token, ok := <-localOut:
@@ -308,13 +417,14 @@ func (p *AdaptiveProvider) GenerateStream(ctx context.Context, messages []Messag
 		return outChan, errChan
 	}
 
-	return local.GenerateStream(ctx, messages)
+	return localStream(ctx)
 }
 
 func (p *AdaptiveProvider) CreateEmbedding(ctx context.Context, text string) ([]float32, error) {
 	p.mu.RLock()
 	mode := p.activeMode
 	local := p.localProvider
+	router := p.localRouter
 	cloud := p.cloudProvider
 	inCooldown := time.Now().Before(p.cloudCooldownUntil)
 	p.mu.RUnlock()
@@ -328,5 +438,8 @@ func (p *AdaptiveProvider) CreateEmbedding(ctx context.Context, text string) ([]
 		p.handleCloudError(err)
 	}
 
+	if router != nil {
+		return router.CreateEmbedding(ctx, text)
+	}
 	return local.CreateEmbedding(ctx, text)
 }

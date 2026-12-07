@@ -35,10 +35,10 @@ CONTENU HTML BRUT :
 %s
 
 CRITÈRES STRICTS D'ÉVALUATION, DE RIGUEUR ET D'AUDIT FACTUEL :
-1. AUDIT FACTUEL ET INTERDICTION STRICTE DES HALLUCINATIONS :
-   - Vérifie rigoureusement la vérificabilité de toutes les références, de tous les exemples et des cas d'étude cités dans l'article.
+1. AUDIT FACTUEL, INTERDICTION DES HALLUCINATIONS ET ZÉRO RÉÉCRITURE DE MÉMOIRE :
+   - Vérifie la cohérence interne de l'article et élimine les inventions évidentes ou formulations spéculatives.
    - INTERDICTION FORMELLE d'extrapoler ou d'inventer des noms de projets, d'organismes, d'équipes de recherche, de chercheurs, de publications ou d'exemples fictifs.
-   - Si une donnée factuelle ou une étude spécifique citée dans le texte paraît inventée ou invérifiable, remplace-la par la description générale du principe ou du mécanisme technique/scientifique sans citer de projet fictif.
+   - RÈGLE STRICTE (TU N'AS PAS ACCÈS AU WEB) : ne modifie JAMAIS de mémoire une date d'édition, un titre d'ouvrage (français ou étranger), un numéro/nom de revue, un nom d'album ou un DOI. L'Agent Vérificateur connecté au web est chargé d'authentifier ces éléments à l'étape suivante ; si une date ou une référence te paraît douteuse, laisse-la intacte et signale-la dans ---REVIEW_NOTES--- sans en inventer une autre.
 2. PRÉSERVATION DU CONTENU ET ENRICHISSEMENT DOCUMENTAIRE :
    - Ne résume JAMAIS, ne condense JAMAIS et ne tronque JAMAIS le contenu existant.
    - N'ajoute aucun fait non sourcé ou théorie spéculative dans le texte rédigé : ton rôle porte sur la forme, la structure et la rigueur éditoriale.
@@ -60,8 +60,10 @@ CRITÈRES STRICTS D'ÉVALUATION, DE RIGUEUR ET D'AUDIT FACTUEL :
    - Si l'article ou une section s'arrête brusquement (phrase inachevée, balise "<" non fermée, tableau annoncé mais non rédigé), tu DOIS obligatoirement compléter jusqu'à une véritable conclusion, en synthétisant ce qui a déjà été dit, SANS introduire de faits nouveaux, et fermer proprement toutes les balises HTML ouvertes (dont impérativement </article>).
 7. MOTS-CLÉS VISUELS UNSPLASH :
    - Vérifie que le mot-clé visuel est en ANGLAIS, précis et adapté à la recherche d'une photo réaliste sur Unsplash (ex: "datacenter server rack", "neural brain computing").
-8. PROPRETÉ & STYLE :
-   - Corrige les coquilles orthographiques ou grammaticales.
+8. PROPRETÉ, ORTHOGRAPHE, TERMINOLOGIE & INTÉGRITÉ HTML :
+   - Corrige soigneusement toutes les coquilles orthographiques, grammaticales et typographiques (accents, ligatures comme « Ricœur », « œuvre », verbes comme « systématiser »).
+   - Vérifie la terminologie disciplinaire exacte : élimine les néologismes hybrides ou calques (ex. « niveau neutre » et non « neutique »).
+   - Supprime tout doublon d'item de liste <li> consécutif et assure-toi que chaque balise <li>, <p>, <strong>, <em> est correctement fermée.
    - Supprime toute mention méta ou de politesse (ex: "Voici l'article relu").
 
 Formatte OBLIGATOIREMENT ta réponse selon ce schéma strict :
@@ -107,8 +109,13 @@ func (r *ReviewerAgent) Review(ctx context.Context, draft *scheduler.ArticleDraf
 		"RÈGLE ABSOLUE : N'émets AUCUN délimiteur (AUCUN '---REVIEW_NOTES---', AUCUN '---REVIEWED_CONTENT---', etc.), AUCUN préambule, AUCUNE note de révision, AUCUN mot-clé, et AUCUN titre.\n" +
 		"Ne recommence PAS l'article au début. Écris UNIQUEMENT la suite directe du code HTML pour terminer la conclusion, inclure le tableau de sources avec DOIs et clore avec </article>."
 
-	res, errGen := llm.GenerateWithCustomContinuation(ctx, r.provider, messages, 6144, continuationPrompt, func(pass int) {
-		fmt.Printf("[ReviewerAgent] Plafond de tokens atteint lors de la relecture (finish_reason=length) : poursuite automatique #%d...\n", pass)
+	res, errGen := llm.GenerateWithContinuationOptions(llm.WithProfile(ctx, llm.ProfileAnalytical), r.provider, messages, llm.DefaultReviewMaxTokens, llm.ContinuationOptions{
+		ContinuationPrompt: continuationPrompt,
+		MaxPasses:          4,
+		IsIncomplete:       scheduler.IsArticleHTMLTruncated,
+		OnLengthDetected: func(pass int) {
+			fmt.Printf("[ReviewerAgent] Troncature / plafond de tokens détecté lors de la relecture : poursuite automatique #%d...\n", pass)
+		},
 	})
 	if errGen != nil {
 		// Fallback to algorithmic check if LLM generation fails
@@ -131,6 +138,22 @@ func (r *ReviewerAgent) Review(ctx context.Context, draft *scheduler.ArticleDraf
 	}
 	if parsedNotes == "" {
 		parsedNotes = "Relecture effectuée avec succès par le ReviewerAgent."
+	}
+
+	// Anti-truncation safeguard: never allow the reviewer to replace a substantial, complete
+	// article with a severely truncated or conclusion-stripped fragment.
+	rawTextLen := len(scheduler.StripHTML(contentToReview))
+	revTextLen := len(scheduler.StripHTML(parsedContent))
+	rawHadConclusion := scheduler.HasConclusionSection(contentToReview)
+	revHasConclusion := scheduler.HasConclusionSection(parsedContent)
+	lostTooMuch := rawTextLen >= 2500 && revTextLen < int(float64(rawTextLen)*0.65)
+	lostConclusion := rawHadConclusion && !revHasConclusion && rawTextLen >= 2500 && revTextLen < int(float64(rawTextLen)*0.85)
+	newlyTruncated := scheduler.IsArticleHTMLTruncated(parsedContent) && !scheduler.IsArticleHTMLTruncated(contentToReview)
+	if lostTooMuch || lostConclusion || newlyTruncated {
+		fmt.Printf("[ReviewerAgent] ⚠️ Garde-fou anti-troncature activé : contenu relu trop court ou incomplet (%d -> %d car. texte, conclusion %v -> %v). Maintien du brouillon intégral nettoyé.\n",
+			rawTextLen, revTextLen, rawHadConclusion, revHasConclusion)
+		parsedContent = contentToReview
+		parsedNotes = parsedNotes + " [Garde-fou anti-troncature : maintien du contenu intégral original pour éviter toute coupure.]"
 	}
 
 	// Always pass through CleanToSemanticHTML to guarantee 100% pure semantic HTML without raw Markdown

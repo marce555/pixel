@@ -511,3 +511,41 @@ func TestVerifyCandidatePublication(t *testing.T) {
 	}
 }
 
+func TestValidatorPreservesNonDOIBooksAndRejectsFakeJournalPapers(t *testing.T) {
+	// Mock empty Crossref & PubMed registries (no DOI found)
+	emptyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","message":{"total-results":0,"items":[]}}`))
+	}))
+	defer emptyServer.Close()
+
+	cr := NewCrossrefClient("test@appliyou.fr")
+	cr.SetBaseURL(emptyServer.URL)
+	v := NewValidatorWithClients(cr, nil, "")
+
+	articleHTML := `<article class="blog-article">
+<h2>Références et Sources Documentaires</h2>
+<table>
+<thead><tr><th>Référence / Source</th><th>Type de Ressource</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><strong>Gadamer H.-G.</strong>, <em>Vérité et méthode</em>, 1960</td><td>Ouvrage fondateur / Philosophie</td><td>Préjugé et cercle herméneutique (Non applicable : pas de DOI)</td></tr>
+<tr><td><strong>Dupont J.</strong> (2022)</td><td>Nature</td><td>Article de recherche fictif sur la téléportation quantique biologique</td></tr>
+</tbody>
+</table>
+</article>`
+
+	cleaned, report, err := v.ValidateAndSanitize(context.Background(), articleHTML, nil)
+	if err != nil {
+		t.Fatalf("ValidateAndSanitize failed: %v", err)
+	}
+	if !strings.Contains(cleaned, "Gadamer") {
+		t.Errorf("expected classic philosophy book (no DOI) to be preserved, got:\n%s", cleaned)
+	}
+	if strings.Contains(cleaned, "Dupont") {
+		t.Errorf("expected fake Nature research article to be removed, got:\n%s", cleaned)
+	}
+	if report.Removed != 1 {
+		t.Errorf("expected exactly 1 fake journal row removed, got %d", report.Removed)
+	}
+}
+

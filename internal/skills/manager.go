@@ -249,7 +249,7 @@ Ne mets aucun texte avant ou après ces deux blocs. Ton JSON doit être syntaxiq
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		fmt.Printf("[SkillManager] Génération LLM (Tentative %d/%d)...\n", attempt, maxRetries)
-		resp, err := sm.llmProvider.Generate(ctx, messages)
+		resp, err := sm.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 		if err != nil {
 			return "", "", fmt.Errorf("erreur génération LLM: %v", err)
 		}

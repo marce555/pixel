@@ -1,0 +1,17 @@
+[Unit]
+Description=Pixel LLM Server - Qwen3.5-9B Fallback/Stable (RTX 5060 CUDA)
+After=network.target
+Conflicts=pixel-llm-qwen4.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/marceloc/Documents/Pixel
+ExecStart=/home/marceloc/Documents/Pixel/bin/start_llama_cuda.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=90
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target

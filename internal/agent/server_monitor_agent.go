@@ -11,6 +11,7 @@ import (
 
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
+	"github.com/marce555/pixel/internal/resourceagent"
 	"github.com/marce555/pixel/internal/skills"
 )
 
@@ -64,7 +65,9 @@ func (s *ServerMonitorAgent) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(1 * time.Minute):
-			s.CheckOnce(ctx)
+			if !resourceagent.IsDJStudioActive() {
+				s.CheckOnce(ctx)
+			}
 		}
 
 		ticker := time.NewTicker(1 * time.Minute)
@@ -76,6 +79,9 @@ func (s *ServerMonitorAgent) Start(ctx context.Context) {
 				log.Println("[ServerMonitorAgent] Arrêt de l'agent de surveillance serveur.")
 				return
 			case <-ticker.C:
+				if resourceagent.IsDJStudioActive() {
+					continue
+				}
 				settings := s.coreMemory.GetServerMonitorSettings()
 				if !settings.Enabled {
 					continue
@@ -194,7 +200,7 @@ Réponds STRICTEMENT sous forme d'un objet JSON avec les clés :
 		{Role: llm.RoleUser, Content: userPrompt},
 	}
 
-	resp, err := s.llmProvider.Generate(ctx, messages)
+	resp, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 	if err != nil {
 		return false, "", err
 	}

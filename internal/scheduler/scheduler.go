@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/marce555/pixel/internal/resourceagent"
 )
 
 type TaskStatus string
@@ -431,6 +432,24 @@ func (s *Scheduler) HasActiveTasks() bool {
 	return false
 }
 
+// CancelBackgroundTasksForDJMode cancels any currently running heavy background tasks
+// (such as article publishing, deep research, audits, or skill builds) while leaving audio playback untouched.
+func (s *Scheduler) CancelBackgroundTasksForDJMode() int {
+	s.mu.RLock()
+	var toCancel []string
+	for _, t := range s.tasks {
+		if t.Status == StatusRunning && t.Type != "play_music" {
+			toCancel = append(toCancel, t.ID)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, id := range toCancel {
+		_ = s.Cancel(id)
+	}
+	return len(toCancel)
+}
+
 func (s *Scheduler) getTaskByIDUnlocked(id string) (*Task, error) {
 	for _, t := range s.tasks {
 		if t.ID == id {
@@ -468,8 +487,12 @@ func (s *Scheduler) dispatchTasks(ctx context.Context) {
 	defer s.mu.Unlock()
 
 	now := time.Now()
+	djActive := resourceagent.IsDJStudioActive()
 	for _, task := range s.tasks {
 		if task.Status == StatusPending && !task.ScheduledAt.After(now) {
+			if djActive && task.Type != "play_music" {
+				continue
+			}
 			// Acquire execution details under read lock equivalent
 			handler, ok := s.handlers[task.Type]
 			if !ok {

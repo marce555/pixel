@@ -42,6 +42,9 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 ---TITLE---
 [Titre accrocheur, précis et professionnel de l'article]
 
+---CATEGORY---
+[Une SEULE catégorie éditoriale la plus pertinente parmi : Technologies, Sciences, Culture, Santé, Environnement, Société]
+
 ---KEYWORDS---
 [Un SEUL mot clé visuel très pertinent en anglais (ex: cybersecurity, devops, battery, quantum, cloud, server) pour chercher l'image d'illustration sur Unsplash]
 
@@ -65,15 +68,33 @@ func CleanTopic(text string) string {
 
 // ParseDelimitedArticle parses the LLM output separated by ---TITLE---, ---KEYWORDS---, and ---CONTENT---.
 func ParseDelimitedArticle(output string) (string, string, string) {
-	var title, keywords, content string
+	title, _, keywords, content := ParseDelimitedArticleWithCategory(output)
+	return title, keywords, content
+}
+
+// ParseDelimitedArticleWithCategory parses ---TITLE---, ---CATEGORY---, ---KEYWORDS---, and ---CONTENT---,
+// inferring an appropriate French category if ---CATEGORY--- was omitted.
+func ParseDelimitedArticleWithCategory(output string) (string, string, string, string) {
+	var title, category, keywords, content string
 
 	// 1. Extract markers robustly without splitting on markdown dividers
-	title = extractBetweenMarkers(output, "---TITLE---", "---KEYWORDS---")
+	title = extractBetweenMarkers(output, "---TITLE---", "---CATEGORY---")
+	if title == "" {
+		title = extractBetweenMarkers(output, "---TITLE---", "---KEYWORDS---")
+	}
 	if title == "" {
 		title = extractBetweenMarkers(output, "---TITLE---", "---CONTENT---")
 	}
 
+	category = extractBetweenMarkers(output, "---CATEGORY---", "---KEYWORDS---")
+	if category == "" {
+		category = extractBetweenMarkers(output, "---CATEGORY---", "---CONTENT---")
+	}
+
 	keywords = extractBetweenMarkers(output, "---KEYWORDS---", "---CONTENT---")
+	if keywords == "" {
+		keywords = extractBetweenMarkers(output, "---KEYWORDS---", "---CATEGORY---")
+	}
 	if keywords == "" {
 		keywords = extractBetweenMarkers(output, "---KEYWORDS---", "---TITLE---")
 	}
@@ -89,6 +110,9 @@ func ParseDelimitedArticle(output string) (string, string, string) {
 			if strings.HasPrefix(lowerTrimmed, "title") {
 				t := strings.TrimPrefix(trimmed[5:], ":")
 				title = strings.TrimSpace(t)
+			} else if strings.HasPrefix(lowerTrimmed, "category") {
+				cat := strings.TrimPrefix(trimmed[8:], ":")
+				category = strings.TrimSpace(cat)
 			} else if strings.HasPrefix(lowerTrimmed, "keywords") {
 				k := strings.TrimPrefix(trimmed[8:], ":")
 				keywords = strings.TrimSpace(k)
@@ -106,18 +130,24 @@ func ParseDelimitedArticle(output string) (string, string, string) {
 
 	// Clean up markdown block wraps if the LLM outputted them inside delimiters
 	title = cleanMarkdownWraps(title)
+	category = cleanMarkdownWraps(category)
 	keywords = cleanMarkdownWraps(keywords)
 	content = cleanMarkdownWraps(content)
 
 	if title != "" {
 		title = CleanTopic(title)
 	}
+	category = scheduler.CleanExtractedField(category)
 
 	if content != "" {
 		content = scheduler.CleanToSemanticHTML(content, title)
 	}
 
-	return title, keywords, content
+	if category == "" {
+		category = scheduler.InferArticleCategory(title, content)
+	}
+
+	return title, category, keywords, content
 }
 
 func extractBetweenMarkers(text, startMarker, endMarker string) string {

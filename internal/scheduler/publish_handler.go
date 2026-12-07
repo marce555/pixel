@@ -239,6 +239,9 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 ---TITLE---
 [Titre accrocheur, précis et professionnel de l'article]
 
+---CATEGORY---
+[Une SEULE catégorie éditoriale la plus pertinente parmi : Technologies, Sciences, Culture, Santé, Environnement, Société]
+
 ---KEYWORDS---
 [Un SEUL mot clé visuel très pertinent en anglais (ex: cybersecurity, devops, battery, quantum, cloud, server) pour chercher l'image d'illustration sur Unsplash]
 
@@ -256,8 +259,12 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 				return fmt.Errorf("provider nil")
 			}
 
-			res, errGen := llm.GenerateWithContinuation(ctx, provider, messages, 6144, func(pass int) {
-				task.AppendLog(fmt.Sprintf("⚠️ Plafond de tokens atteint lors de la rédaction (finish_reason=length) : poursuite automatique #%d lancée pour achever la conclusion...", pass))
+			res, errGen := llm.GenerateWithContinuationOptions(llm.WithProfile(ctx, llm.ProfileDeepAnalytical), provider, messages, llm.DefaultArticleMaxTokens, llm.ContinuationOptions{
+				MaxPasses:    4,
+				IsIncomplete: IsArticleHTMLTruncated,
+				OnLengthDetected: func(pass int) {
+					task.AppendLog(fmt.Sprintf("⚠️ Troncature / plafond de tokens détecté lors de la rédaction : poursuite automatique #%d lancée pour achever la conclusion...", pass))
+				},
 			})
 			if errGen != nil {
 				task.AppendLog(fmt.Sprintf("Erreur lors de la rédaction LLM : %v", errGen))
@@ -265,14 +272,23 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 			}
 
 			// Parse article
-			var genTitle, genKeywords, genContent string
+			var genTitle, genCategory, genKeywords, genContent string
 			parts := strings.Split(res, "---TITLE---")
 			if len(parts) > 1 {
-				p2 := strings.Split(parts[1], "---KEYWORDS---")
-				if len(p2) > 1 {
+				afterTitle := parts[1]
+				if catParts := strings.Split(afterTitle, "---CATEGORY---"); len(catParts) > 1 {
+					genTitle = strings.TrimSpace(catParts[0])
+					afterCat := catParts[1]
+					if p2 := strings.Split(afterCat, "---KEYWORDS---"); len(p2) > 1 {
+						genCategory = strings.TrimSpace(p2[0])
+						if p3 := strings.Split(p2[1], "---CONTENT---"); len(p3) > 1 {
+							genKeywords = strings.TrimSpace(p3[0])
+							genContent = strings.TrimSpace(p3[1])
+						}
+					}
+				} else if p2 := strings.Split(afterTitle, "---KEYWORDS---"); len(p2) > 1 {
 					genTitle = strings.TrimSpace(p2[0])
-					p3 := strings.Split(p2[1], "---CONTENT---")
-					if len(p3) > 1 {
+					if p3 := strings.Split(p2[1], "---CONTENT---"); len(p3) > 1 {
 						genKeywords = strings.TrimSpace(p3[0])
 						genContent = strings.TrimSpace(p3[1])
 					}
@@ -284,11 +300,17 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 			if genTitle != "" {
 				payload.Title = CleanExtractedField(genTitle)
 			}
+			if genCategory != "" {
+				payload.Category = CleanExtractedField(genCategory)
+			}
 			if genKeywords != "" {
 				payload.Keywords = CleanExtractedField(genKeywords)
 			}
 			genContent = CleanToSemanticHTML(genContent, payload.Title)
 			payload.Content = genContent
+			if payload.Category == "" {
+				payload.Category = InferArticleCategory(payload.Title, payload.Content)
+			}
 
 			if len(payload.Content) < 1200 {
 				msg := fmt.Sprintf("Publication annulée : le contenu généré est trop court (%d car.), publication rejetée.", len(payload.Content))
@@ -593,7 +615,10 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 			task.AppendLog(fmt.Sprintf("Avertissement lors de la saisie du titre : %v", err))
 		}
 
-		// Select Category
+		// Select Category (matching synonyms across AppliYou's dropdown options)
+		if strings.TrimSpace(payload.Category) == "" {
+			payload.Category = InferArticleCategory(payload.Title, payload.Content)
+		}
 		if payload.Category != "" {
 			task.AppendLog(fmt.Sprintf("Sélection de la catégorie : %s", payload.Category))
 			catCtx, cancelCat := context.WithTimeout(chromeCtx, 15*time.Second)
@@ -603,11 +628,24 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 					if (!select) return false;
 					const options = Array.from(select.options);
 					const targetText = %q.toLowerCase();
-					for (const option of options) {
-						if (option.text.toLowerCase().includes(targetText) || option.value.toLowerCase().includes(targetText)) {
-							select.value = option.value;
-							select.dispatchEvent(new Event('change', { bubbles: true }));
-							return true;
+					const synonyms = {
+						"culture": ["culture", "art", "arts", "musique", "philosophie", "humanit", "société", "societe", "décryptage", "reflexion"],
+						"sciences": ["science", "sciences", "recherche", "physique", "biologie", "espace"],
+						"santé": ["santé", "sante", "médecine", "medecine", "biologie", "science"],
+						"environnement": ["environnement", "climat", "écologie", "ecologie", "planète", "nature", "science"],
+						"société": ["société", "societe", "économie", "economie", "éthique", "ethique", "culture"],
+						"technologies": ["technologie", "technologies", "tech", "informatique", "ia", "numérique", "ingenierie"]
+					};
+					const matchList = synonyms[targetText] || [targetText];
+					for (const cand of matchList) {
+						for (const option of options) {
+							const t = option.text.toLowerCase();
+							const v = option.value.toLowerCase();
+							if (t.includes(cand) || v.includes(cand)) {
+								select.value = option.value;
+								select.dispatchEvent(new Event('change', { bubbles: true }));
+								return true;
+							}
 						}
 					}
 					if (options.length > 1) {
@@ -984,9 +1022,66 @@ Formatte ta réponse EXACTEMENT avec la structure suivante :
 			chromedp.Run(chromeCtx, chromedp.Sleep(500*time.Millisecond))
 		}
 
-		// 1. Click "Améliorer avec l'IA" (#enhanceBtn) and keep session open until completion
+		// 1. Either fill verified content/summary/meta directly (default: preserves Pixel's verified Qwen4 article
+		// without external Mistral rewrite/truncation risk), or optionally click "#enhanceBtn" if PIXEL_APPLIYOU_AI_ENHANCE=on.
 		if !AppliYouAIEnhanceEnabled() {
-			task.AppendLog("Amélioration IA du site désactivée via PIXEL_APPLIYOU_AI_ENHANCE.")
+			task.AppendLog("Amélioration IA externe (#enhanceBtn) ignorée : injection directe du contenu vérifié, de la synthèse exécutive et de la méta-description de Pixel...")
+			contentJSON, _ := json.Marshal(payload.Content)
+			cleanSummary := GenerateExecutiveSummaryWithLLM(ctx, provider, payload.Title, payload.Content)
+			sumJSON, _ := json.Marshal(cleanSummary)
+			cleanMeta := GenerateMetaDescription(payload.Title, payload.Content)
+			metaJSON, _ := json.Marshal(cleanMeta)
+
+			fillCtx, cancelFill := context.WithTimeout(chromeCtx, 20*time.Second)
+			_ = chromedp.Run(fillCtx,
+				chromedp.Evaluate(fmt.Sprintf(`(function() {
+					const contentVal = %s;
+					const sumVal = %s;
+					const metaVal = %s;
+					if (typeof tinymce !== 'undefined') {
+						if (tinymce.get('raw_content')) {
+							tinymce.get('raw_content').setContent(contentVal);
+							tinymce.get('raw_content').save();
+						}
+						if (tinymce.get('content')) {
+							tinymce.get('content').setContent(contentVal);
+							tinymce.get('content').save();
+						}
+						if (tinymce.get('summary')) {
+							tinymce.get('summary').setContent(sumVal);
+							tinymce.get('summary').save();
+						}
+						tinymce.triggerSave();
+					}
+					const taRaw = document.getElementById('raw_content') || document.querySelector('textarea[name="raw_content"]');
+					if (taRaw) {
+						taRaw.value = contentVal;
+						taRaw.dispatchEvent(new Event('input', { bubbles: true }));
+						taRaw.dispatchEvent(new Event('change', { bubbles: true }));
+					}
+					const taContent = document.getElementById('content') || document.querySelector('textarea[name="content"]');
+					if (taContent) {
+						taContent.value = contentVal;
+						taContent.dispatchEvent(new Event('input', { bubbles: true }));
+						taContent.dispatchEvent(new Event('change', { bubbles: true }));
+					}
+					const sum = document.getElementById('summary') || document.querySelector('textarea[name="summary"]');
+					if (sum) {
+						sum.value = sumVal;
+						sum.dispatchEvent(new Event('input', { bubbles: true }));
+						sum.dispatchEvent(new Event('change', { bubbles: true }));
+					}
+					const meta = document.getElementById('meta_description') || document.querySelector('textarea[name="meta_description"]');
+					if (meta) {
+						meta.value = metaVal;
+						meta.dispatchEvent(new Event('input', { bubbles: true }));
+						meta.dispatchEvent(new Event('change', { bubbles: true }));
+					}
+					return true;
+				})()`, string(contentJSON), string(sumJSON), string(metaJSON)), nil),
+				chromedp.Sleep(1*time.Second),
+			)
+			cancelFill()
 		} else {
 			task.AppendLog("Lancement de l'amélioration de l'article avec le bouton « Améliorer avec l'IA » (#enhanceBtn)...")
 			err = chromedp.Run(chromeCtx,

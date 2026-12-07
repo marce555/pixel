@@ -180,7 +180,7 @@ func (vm *VoiceManager) transcribeViaServer(ctx context.Context, wavPath string)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	client := http.Client{Timeout: 30 * time.Second}
+	client := http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

@@ -13,6 +13,7 @@ import (
 
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
+	"github.com/marce555/pixel/internal/resourceagent"
 )
 
 type EmailMessage struct {
@@ -74,6 +75,9 @@ func (g *GmailAgent) Start(ctx context.Context) {
 				fmt.Println("[GmailAgent] Arrêt de l'agent Gmail.")
 				return
 			case <-ticker.C:
+				if resourceagent.IsDJStudioActive() {
+					continue
+				}
 				settings := g.coreMemory.GetGmailSettings()
 				if !settings.Enabled || settings.Email == "" || settings.AppPassword == "" {
 					continue

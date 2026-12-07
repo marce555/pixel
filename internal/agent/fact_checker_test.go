@@ -365,3 +365,52 @@ func TestFactCheckerFallbackDoesNotRejectValidArticle(t *testing.T) {
 		t.Fatalf("expected valid article NOT to be rejected when falling back to local model, got summary: %s", report.Summary)
 	}
 }
+
+func TestFactCheckerVerifyClaimRetriesMalformedJSON(t *testing.T) {
+	verdictCalls := 0
+	searcher := &mockFactSearcher{
+		webResults: map[string]string{
+			"nattiez": "Musicologie générale et sémiologie (1987), Music and Discourse (1990).",
+		},
+	}
+	mockLLM := &scriptedFactLLM{
+		onGenerate: func(messages []llm.Message) string {
+			last := messages[len(messages)-1].Content
+			switch {
+			case strings.Contains(last, "AFFIRMATIONS FACTUELLES"):
+				return `[{"claim":"Nattiez publie Musicologie générale en 1984","excerpt":"Musicologie générale et sémiologie (1984)","kind":"date","query":"nattiez","central":false}]`
+			case strings.Contains(last, "AFFIRMATION À VÉRIFIER"):
+				verdictCalls++
+				if verdictCalls == 1 {
+					// Simulate thinking starvation / truncated JSON on first try
+					return `{"verdict": "imprécis", "evidence": "coupé`
+				}
+				return `{"verdict":"imprécis","evidence":"Publié en 1987, pas 1984.","source_url":"https://example.org/nattiez","correction":"Musicologie générale et sémiologie (1987)"}`
+			case strings.Contains(last, "Réécris CE BLOC UNIQUEMENT"):
+				return `<p>Jean-Jacques Nattiez publie <em>Musicologie générale et sémiologie</em> (1987).</p>`
+			default:
+				return "{}"
+			}
+		},
+	}
+
+	fc := NewFactCheckerAgent(nil, searcher)
+	fc.primaryOverride = mockLLM
+	fc.labelOverride = "qwen4-test"
+	fc.concurrency = 1
+
+	rawHTML := `<article class="blog-article"><p>Jean-Jacques Nattiez publie <em>Musicologie générale et sémiologie</em> (1984).</p></article>`
+	report, corrected, err := fc.Check(context.Background(), "Sémiologie", rawHTML, nil)
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if verdictCalls != 2 {
+		t.Errorf("expected 2 verdict calls (retry on malformed JSON), got %d", verdictCalls)
+	}
+	if report.Verdict != scheduler.FactCheckCorrected || report.Corrections != 1 {
+		t.Errorf("expected FactCheckCorrected with 1 correction, got %s (%d)", report.Verdict, report.Corrections)
+	}
+	if !strings.Contains(corrected, "(1987)") {
+		t.Errorf("expected corrected HTML to contain (1987), got: %s", corrected)
+	}
+}

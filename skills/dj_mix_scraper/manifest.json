@@ -1,0 +1,7 @@
+{
+  "name": "dj_mix_scraper",
+  "description": "Recherche avancée de titres et d'idées de mixage par mot-clé thématique en scrapant des sites DJ spécialisés (MixesDB, 1001Tracklists, RemixRotation / Beatport & Traxsource, Deezer DJ Playlists, Official Dance Charts) avec enrichissement BPM / Clé Camelot (SongBPM), filtrage BPM compatible et classement des véritables Hits prêts à télécharger en qualité Hi-Fi via yt-dlp.",
+  "executable": "python3",
+  "script": "run.py",
+  "router_instructions": "Utilise 'skill_dj_mix_scraper' dès que l'utilisateur demande des idées de titres à mixer, une liste thématique de hits compatibles en BPM, un scraping de playlists DJ ou de charts club (ex: 'trouve-moi des idées de hits Italo Disco 120 BPM', 'cherche des titres Afro House pour mixer', 'donne-moi une liste de hits French Touch compatibles en BPM'). Dans 'query', mets le thème musical et le BPM éventuel."
+}

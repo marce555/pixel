@@ -4,12 +4,16 @@
 pixel_gui
 bin/pixel
 bin/pixel_gui
+bin/mix_gui
+bin/llama-server-cuda
+bin/llama-cuda-libs/
 cmd/test_chrome
 cmd/test_research
 test_research.go
 force_publish
 *.exe
 *.test
+*.db
 
 # Python & Caches
 __pycache__/

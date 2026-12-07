@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/marce555/pixel/internal/citations"
 	"github.com/marce555/pixel/internal/llm"
@@ -227,19 +228,27 @@ Réponds UNIQUEMENT sous cette forme JSON :
 		{Role: llm.RoleUser, Content: userPrompt},
 	}
 
-	res, err := llm.GenerateWithContinuation(ctx, b.provider, msgs, 4096, nil)
+	res, err := llm.GenerateWithContinuation(llm.WithProfile(ctx, llm.ProfileBalanced), b.provider, msgs, llm.DefaultAuditMaxTokens, nil)
 	if err != nil {
 		logf(fmt.Sprintf("⚠️ Erreur lors de l'audit bibliographique : %v", err))
 		return content, report, err
 	}
 	logf(fmt.Sprintf("  🔍 Réponse brute LLM audit bibliographique :\n%s", res))
 
-	// 5. Parse findings
+	// 5. Parse findings (with automatic retry at ProfileRealtime if JSON was malformed/starved)
 	cleanJSON := fcExtractJSON(res, '{', '}')
 	var parsed biblioAuditResponseJSON
 	if errJSON := json.Unmarshal([]byte(cleanJSON), &parsed); errJSON != nil {
-		logf(fmt.Sprintf("⚠️ Réponse audit bibliographique non parsable : %v", errJSON))
-		return content, report, nil
+		if retryRes, retryErr := llm.GenerateWithContinuation(llm.WithProfile(ctx, llm.ProfileRealtime), b.provider, msgs, llm.DefaultAuditMaxTokens, nil); retryErr == nil {
+			cleanRetry := fcExtractJSON(retryRes, '{', '}')
+			if errRetryJSON := json.Unmarshal([]byte(cleanRetry), &parsed); errRetryJSON == nil {
+				errJSON = nil
+			}
+		}
+		if errJSON != nil {
+			logf(fmt.Sprintf("⚠️ Réponse audit bibliographique non parsable : %v", errJSON))
+			return content, report, nil
+		}
 	}
 
 	// Helpers for robust target identification and cleaning
@@ -408,10 +417,11 @@ func (b *BibliographicAuditorAgent) ensureSeminalReferences(ctx context.Context,
 		return content
 	}
 
-	// Also check if any table row or citation actually present in the content has a valid DOI or recognized institution
+	// Also check if any table row or citation actually present in the content has a valid DOI,
+	// recognized institution, or non-DOI book/cultural work already verified.
 	remainingCitations := citations.ParseCitations(content)
 	for _, c := range remainingCitations {
-		if c.DOI != "" || citations.IsInstitutionalCitation(c.RawText) {
+		if c.DOI != "" || citations.IsInstitutionalCitation(c.RawText) || citations.IsNonDOIBookOrCulturalWork(c) {
 			return content
 		}
 	}
@@ -582,7 +592,7 @@ Réponds STRICTEMENT avec ce format JSON :
 		{Role: llm.RoleUser, Content: userPrompt},
 	}
 
-	res, err := llm.GenerateWithContinuation(ctx, b.provider, msgs, 2048, nil)
+	res, err := llm.GenerateWithContinuation(llm.WithProfile(ctx, llm.ProfileBalanced), b.provider, msgs, 4096, nil)
 	if err != nil {
 		logf(fmt.Sprintf("⚠️ Erreur lors de la découverte de références fondatrices : %v", err))
 		return nil
@@ -591,8 +601,15 @@ Réponds STRICTEMENT avec ce format JSON :
 	cleanJSON := fcExtractJSON(res, '{', '}')
 	var parsed seminalCandidateListJSON
 	if errJSON := json.Unmarshal([]byte(cleanJSON), &parsed); errJSON != nil {
-		logf(fmt.Sprintf("⚠️ JSON découverte non parsable : %v", errJSON))
-		return nil
+		if retryRes, retryErr := llm.GenerateWithContinuation(llm.WithProfile(ctx, llm.ProfileRealtime), b.provider, msgs, 4096, nil); retryErr == nil {
+			if errRetryJSON := json.Unmarshal([]byte(fcExtractJSON(retryRes, '{', '}')), &parsed); errRetryJSON == nil {
+				errJSON = nil
+			}
+		}
+		if errJSON != nil {
+			logf(fmt.Sprintf("⚠️ JSON découverte non parsable : %v", errJSON))
+			return nil
+		}
 	}
 
 	return parsed.Publications
@@ -635,13 +652,34 @@ func generateSeminalReferencesTable(verified []citations.VerifiedCandidate) stri
 	return sb.String()
 }
 
+func capitalizeAuthorName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	var b strings.Builder
+	capNext := true
+	for _, r := range name {
+		if capNext && unicode.IsLetter(r) {
+			b.WriteRune(unicode.ToUpper(r))
+			capNext = false
+			continue
+		}
+		b.WriteRune(r)
+		if r == ' ' || r == '-' || r == '\'' || r == '’' || r == '.' {
+			capNext = true
+		}
+	}
+	return b.String()
+}
+
 func formatCandidateAuthors(authors []string) string {
 	if len(authors) == 0 {
 		return "Auteurs de référence"
 	}
 	var clean []string
 	for _, a := range authors {
-		a = strings.TrimSpace(a)
+		a = capitalizeAuthorName(a)
 		if a != "" {
 			clean = append(clean, a)
 		}

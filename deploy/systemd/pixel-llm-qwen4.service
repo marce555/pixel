@@ -1,0 +1,18 @@
+[Unit]
+Description=Pixel LLM Server - Qwen4-35B-A3B Hybrid (RTX 5060 8GB VRAM + 32GB RAM/NVMe)
+After=network.target
+Conflicts=pixel-llm-qwen35.service llama-cuda.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/marceloc/Documents/Pixel
+ExecStart=/home/marceloc/Documents/Pixel/bin/start_llama_qwen4.sh
+Restart=on-failure
+RestartSec=4
+TimeoutStartSec=180
+TimeoutStopSec=25
+KillSignal=SIGTERM
+OOMScoreAdjust=200
+
+[Install]
+WantedBy=default.target

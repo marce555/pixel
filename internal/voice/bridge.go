@@ -554,6 +554,19 @@ func IsValidPixelBridgePhrase(phrase string) bool {
 }
 
 // MaybeRenewAsync triggers an asynchronous pool refresh if enabled and the cooldown elapsed.
+// NeedsRenewal reports whether the transition phrase pool is eligible for async renewal.
+func (m *VoiceBridgeManager) NeedsRenewal() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.enabled || m.renewInFlight {
+		return false
+	}
+	return m.lastRenewTime.IsZero() || time.Since(m.lastRenewTime) >= m.renewCooldown
+}
+
 func (m *VoiceBridgeManager) MaybeRenewAsync(ctx context.Context, generator BridgeTextGenerator) {
 	if generator == nil {
 		return

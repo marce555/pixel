@@ -11,15 +11,30 @@ import (
 )
 
 var (
-	reInstitutional   = regexp.MustCompile(`(?i)\b(GIEC|IPCC|OMS|WHO|NIH|National Institutes of Health|NOAA|NASA|Copernicus|WMO|CNRS|INSERM|CEA|NIST|ISO|Consensus|Genome Sequencing Consortium)\b`)
-	reHasLink         = regexp.MustCompile(`(?i)<a\b[^>]*href="https?://(?:dx\.)?doi\.org/[^"]*"[^>]*>`)
-	reExistingDOILink = regexp.MustCompile(`(?i)<a\s+[^>]*href=["'][^"']*(?:dx\.)?doi\.org/[^"']*["'][^>]*>.*?</a>`)
-	reExistingDOIText = regexp.MustCompile(`(?i)\bDOI:\s*(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+`)
+	reInstitutional      = regexp.MustCompile(`(?i)\b(GIEC|IPCC|OMS|WHO|NIH|National Institutes of Health|NOAA|NASA|Copernicus|WMO|CNRS|INSERM|CEA|NIST|ISO|Consensus|Genome Sequencing Consortium)\b`)
+	reNonDOIBookHint     = regexp.MustCompile(`(?i)\b(ouvrage|monographie|livre|traité|traite|essai\s+de|corpus\s+sonore|enregistrement|enregistrements|album|discographie|pas\s+de\s+doi|non\s+applicable|isbn|encyclop[ée]d|wikip[ée]dia|documentation\s+officielle)\b`)
+	reScientificPaperTag = regexp.MustCompile(`(?i)\b(article\s+de\s+recherche|revue\s+à\s+comité\s+de\s+lecture|essai\s+clinique|étude\s+clinique)\b`)
+	reHasLink            = regexp.MustCompile(`(?i)<a\b[^>]*href="https?://(?:dx\.)?doi\.org/[^"]*"[^>]*>`)
+	reExistingDOILink    = regexp.MustCompile(`(?i)<a\s+[^>]*href=["'][^"']*(?:dx\.)?doi\.org/[^"']*["'][^>]*>.*?</a>`)
+	reExistingDOIText    = regexp.MustCompile(`(?i)\bDOI:\s*(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+`)
 )
 
 // IsInstitutionalCitation checks if text references a recognized institutional authority.
 func IsInstitutionalCitation(text string) bool {
 	return reInstitutional.MatchString(text)
+}
+
+// IsNonDOIBookOrCulturalWork reports whether a citation clearly refers to a book, monograph,
+// encyclopedia, or cultural recording that legitimately lacks a Crossref/PubMed DOI.
+// Citations that claim a scientific journal or a DOI never qualify here and remain strictly audited.
+func IsNonDOIBookOrCulturalWork(pc ParsedCitation) bool {
+	if strings.TrimSpace(pc.DOI) != "" {
+		return false
+	}
+	if reCommonJournals.MatchString(pc.RawText) || reScientificPaperTag.MatchString(pc.RawText) {
+		return false
+	}
+	return reNonDOIBookHint.MatchString(pc.RawText)
 }
 
 // Validator orchestrates Crossref and PubMed APIs to check and clean scientific citations.
@@ -284,6 +299,10 @@ func (v *Validator) ValidateAndSanitize(ctx context.Context, content string, log
 			report.Institutional++
 			logf(fmt.Sprintf("  🏛️ [INSTITUTIONNEL] %s (Consensus / Organisme officiel)", summarizeCitation(pc)))
 
+		case StatusNonDOISource:
+			report.Institutional++
+			logf(fmt.Sprintf("  📖 [OUVRAGE / HORS-DOI] %s (conservé pour vérification web)", summarizeCitation(pc)))
+
 		case StatusCorrected:
 			report.Corrected++
 			if res.ReplacementHTML != "" && strings.Contains(modifiedContent, pc.Original) {
@@ -460,27 +479,40 @@ func (v *Validator) verifyCitation(ctx context.Context, pc ParsedCitation, logf 
 		crItems, errCR := v.crossref.QueryBibliographic(ctx, pc)
 		if errCR == nil && len(crItems) > 0 {
 			crStatus, bestItem, conf, reason := EvaluateMatch(pc, crItems)
-			res.Status = crStatus
-			res.Confidence = conf
-			res.SourceAPI = "Crossref"
-			res.Reason = reason
-			if bestItem != nil {
-				res.ValidatedDOI = bestItem.DOI
-				if bestItem.DOI != "" {
-					res.DOIURL = "https://doi.org/" + bestItem.DOI
+			if crStatus != StatusNotFound || strings.TrimSpace(res.Citation.DOI) != "" || !IsNonDOIBookOrCulturalWork(pc) {
+				res.Status = crStatus
+				res.Confidence = conf
+				res.SourceAPI = "Crossref"
+				res.Reason = reason
+				if bestItem != nil {
+					res.ValidatedDOI = bestItem.DOI
+					if bestItem.DOI != "" {
+						res.DOIURL = "https://doi.org/" + bestItem.DOI
+					}
+					if len(bestItem.Title) > 0 {
+						res.ActualTitle = bestItem.Title[0]
+					}
+					res.ActualJournal = extractItemJournal(bestItem)
+					res.ActualYear = extractItemYear(bestItem)
+					res.ActualAuthors = extractItemAuthors(bestItem)
 				}
-				if len(bestItem.Title) > 0 {
-					res.ActualTitle = bestItem.Title[0]
-				}
-				res.ActualJournal = extractItemJournal(bestItem)
-				res.ActualYear = extractItemYear(bestItem)
-				res.ActualAuthors = extractItemAuthors(bestItem)
+				return res
 			}
-			return res
 		}
 	}
 
-	// 5. Default fallback if not found
+	// 5. Preserve legitimate books, monographs, and cultural recordings that lack Crossref/PubMed DOIs
+	// (only if no fake DOI was originally claimed and no scientific journal was asserted).
+	hadClaimedDOI := strings.TrimSpace(res.Citation.DOI) != ""
+	if !hadClaimedDOI && IsNonDOIBookOrCulturalWork(pc) {
+		res.Status = StatusNonDOISource
+		res.SourceAPI = "NonDOI"
+		res.Confidence = 0.8
+		res.Reason = "Ouvrage, monographie ou corpus culturel hors registre DOI (conservé pour contrôle web)."
+		return res
+	}
+
+	// 6. Default fallback if not found
 	res.Status = StatusNotFound
 	res.Reason = "Aucune entrée scientifique trouvée dans Crossref et PubMed."
 	return res

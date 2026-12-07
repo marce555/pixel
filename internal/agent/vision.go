@@ -19,6 +19,7 @@ import (
 
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
+	"github.com/marce555/pixel/internal/resourceagent"
 )
 
 // ErrCameraDisabled is returned when a camera scan is requested while the camera is turned off in settings.
@@ -81,6 +82,9 @@ func (va *VisionAgent) Start(ctx context.Context) {
 				va.onBroadcast("VISION:" + msg)
 			}
 			va.firstScanDone = true
+		} else if resourceagent.IsDJStudioActive() {
+			log.Println("[VisionAgent] Premier scan ignoré : Mode Studio DJ actif.")
+			va.firstScanDone = true
 		} else if time.Since(lastActStart) < 2*time.Minute {
 			log.Println("[VisionAgent] Premier scan ignoré car une conversation est déjà active au démarrage.")
 			va.firstScanDone = true
@@ -101,6 +105,9 @@ func (va *VisionAgent) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				// Avoid system overload by checking dynamic suspension conditions
+				if resourceagent.IsDJStudioActive() {
+					continue
+				}
 
 				// 0. Suspension if camera is disabled in settings
 				if va.coreMemory != nil && !va.coreMemory.IsCameraEnabled() {
@@ -108,8 +115,8 @@ func (va *VisionAgent) Start(ctx context.Context) {
 					continue
 				}
 
-				// 1. Suspension if active chat is in progress (preserve NPU loaded model for 5 minutes of inactivity)
-				lastAct := va.stm.GetLastActivity()
+				// 1. Suspension if active chat is in progress on PC or Android (preserve GPU/KV cache for 5 minutes)
+				lastAct := va.stm.GetLastGlobalActivity()
 				if time.Since(lastAct) < 5*time.Minute {
 					log.Println("[VisionAgent] Veille active : conversation en cours (activité récente < 5m). GPU/NPU préservé pour le chat.")
 					continue
@@ -190,7 +197,23 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 	imgBase64 := base64.StdEncoding.EncodeToString(imgBytes)
 	imgDataURL := "data:image/jpeg;base64," + imgBase64
 
-	// 3. Prepare the multimodal OpenAI Vision JSON request payload
+	visionPrompt := "Décris brièvement en une seule phrase simple ce que tu vois devant la caméra. RÈGLE STRICTE : Si l'image est noire, sombre, mal éclairée, floue, ou si aucune personne n'est clairement et nettement visible en pleine lumière, réponds UNIQUEMENT : 'L'image est noire et aucune personne n'est visible.' N'invente JAMAIS de silhouette ni de personne dans l'obscurité. Si une personne est nettement visible, décris brièvement son apparence physique et ce qu'elle fait. Réponds en français."
+
+	// 3. Unifie l'appel Vision vers le provider actif (Qwen4-35B-A3B + mmproj ou Qwen3.5 en rollback)
+	if vp, ok := va.provider.(llm.VisionProvider); ok {
+		visionCtx, cancel := context.WithTimeout(llm.WithProfile(ctx, llm.ProfileRealtime), 45*time.Second)
+		defer cancel()
+		desc, err := vp.GenerateVision(visionCtx, visionPrompt, imgDataURL, 128)
+		if err != nil {
+			return "", fmt.Errorf("appel à l'API vision unifiée échoué: %w", err)
+		}
+		if desc != "" {
+			return strings.TrimSpace(desc), nil
+		}
+		return "", fmt.Errorf("aucune description visuelle renvoyée par le modèle")
+	}
+
+	// Fallback de compatibilité si va.provider n'implémente pas VisionProvider
 	flmURL := "http://127.0.0.1:52625/v1/chat/completions"
 
 	type visionMessageContent struct {
@@ -213,7 +236,7 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 	}
 
 	reqBody := visionRequest{
-		Model:     "qwen3vl-it:4b", // target the vision model pulled by Marcelo
+		Model:     "qwen3vl-it:4b",
 		MaxTokens: 128,
 		Messages: []visionMessage{
 			{
@@ -221,7 +244,7 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 				Content: []visionMessageContent{
 					{
 						Type: "text",
-						Text: "Décris brièvement en une seule phrase simple ce que tu vois devant la caméra. RÈGLE STRICTE : Si l'image est noire, sombre, mal éclairée, floue, ou si aucune personne n'est clairement et nettement visible en pleine lumière, réponds UNIQUEMENT : 'L'image est noire et aucune personne n'est visible.' N'invente JAMAIS de silhouette ni de personne dans l'obscurité. Si une personne est nettement visible, décris brièvement son apparence physique et ce qu'elle fait. Réponds en français.",
+						Text: visionPrompt,
 					},
 					{
 						Type: "image_url",
@@ -237,7 +260,7 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("encodage JSON de la requête vision échoué: %w", err)
 	}
 
-	// 4. Send request to FastFlowLM (FLM)
+	// 4. Send request to fallback endpoint
 	req, err := http.NewRequestWithContext(ctx, "POST", flmURL, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return "", fmt.Errorf("création de la requête HTTP vision échouée: %w", err)
@@ -246,13 +269,13 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 
 	resp, err := va.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("appel à l'API FastFlowLM vision échoué: %w", err)
+		return "", fmt.Errorf("appel à l'API vision échoué: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("erreur FastFlowLM vision %d: %s", resp.StatusCode, string(bodyBytes))
+		return "", fmt.Errorf("erreur vision %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
 	// 5. Parse response
@@ -261,7 +284,7 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
-		} `choices`
+		} `json:"choices"`
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
@@ -274,7 +297,8 @@ func (va *VisionAgent) CaptureAndAnalyze(ctx context.Context) (string, error) {
 	}
 
 	if len(chatResp.Choices) > 0 {
-		return strings.TrimSpace(chatResp.Choices[0].Message.Content), nil
+		clean, _ := llm.ExtractReasoningAndContent(chatResp.Choices[0].Message.Content, "")
+		return strings.TrimSpace(clean), nil
 	}
 
 	return "", fmt.Errorf("aucune description visuelle renvoyée par le modèle (raw: %s)", string(bodyBytes))
@@ -606,7 +630,7 @@ func (va *VisionAgent) generateSessionGreeting(ctx context.Context, description 
 	// (activité récente < 2 minutes), ne pas broadcaster une salutation automatique
 	// qui se superposerait à la réponse naturelle de Pixel.
 	recentMsgsCheck := va.stm.GetMessages()
-	if len(recentMsgsCheck) > 0 && time.Since(va.stm.GetLastActivity()) < 2*time.Minute {
+	if len(recentMsgsCheck) > 0 && time.Since(va.stm.GetLastGlobalActivity()) < 2*time.Minute {
 		log.Println("[VisionAgent] Conversation déjà en cours (activité < 2m). Salutation automatique annulée pour éviter la collision.")
 		return
 	}

@@ -98,7 +98,7 @@ Pour terminer l'investigation (OBLIGATOIRE QUAND TU AS FINI) :
 	for step := 1; step <= maxSteps; step++ {
 		fmt.Printf("[SysadminAgent] Étape d'investigation %d/%d...\n", step, maxSteps)
 
-		resp, err := s.llmProvider.Generate(ctx, messages)
+		resp, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 		if err != nil {
 			return fmt.Sprintf("Erreur lors de la réflexion sysadmin : %v", err)
 		}
@@ -180,7 +180,7 @@ CONSIGNES STRICTES :
 		{Role: llm.RoleUser, Content: userPrompt},
 	}
 
-	report, err := s.llmProvider.Generate(ctx, messages)
+	report, err := s.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 	if err != nil {
 		fmt.Printf("[SysadminAgent] Erreur génération rapport : %v\n", err)
 		return scratchpad

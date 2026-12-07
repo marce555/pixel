@@ -9,8 +9,9 @@ const (
 	StatusValidated     MatchStatus = "VALIDATED"     // Confirmed authentic paper with official DOI/PMID
 	StatusChimera       MatchStatus = "CHIMERA"       // Detected artificial author pairing, fake journal, or impossible year
 	StatusNotFound      MatchStatus = "NOT_FOUND"     // No corresponding paper in Crossref or PubMed
-	StatusInstitutional MatchStatus = "INSTITUTIONAL" // Recognized official body (GIEC, NIH, OMS, etc.)
-	StatusCorrected     MatchStatus = "CORRECTED"     // Successfully re-mapped to the authentic canonical paper
+	StatusInstitutional MatchStatus = "INSTITUTIONAL"  // Recognized official body (GIEC, NIH, OMS, etc.)
+	StatusNonDOISource  MatchStatus = "NON_DOI_SOURCE" // Book, monograph, or cultural work without DOI (verified via web)
+	StatusCorrected     MatchStatus = "CORRECTED"      // Successfully re-mapped to the authentic canonical paper
 	StatusRemoved       MatchStatus = "REMOVED"       // Pure hallucination removed from output
 )
 

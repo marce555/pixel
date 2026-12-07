@@ -1,0 +1,5 @@
+{
+  "name": "bedtime_reminder",
+  "description": "Vérifie l'heure actuelle et avertit l'utilisateur s'il est tard (seuil configurable, 19h par défaut) avec un message d'avertissement adapté au niveau de retard.",
+  "router_instructions": "Utilise ce skill quand l'utilisateur demande s'il est tard, quand il veut un rappel/avertissement pour se coucher, ou quand il définit une heure limite ('rappel à 22h', 'mémorise 23h comme seuil'). Mets la phrase complète de l'utilisateur dans query. Pour désactiver : query = 'desactive le rappel du soir'."
+}

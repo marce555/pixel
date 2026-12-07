@@ -36,9 +36,10 @@ func CleanToSemanticHTML(raw string, title string) string {
 		return ""
 	}
 
-	// Purge any leaked review delimiters, reviewer notes, and deduplicate doubled sections
+	// Purge any leaked review delimiters, reviewer notes, and deduplicate doubled sections/list items
 	content = PurgeLeakedReviewMeta(content, title)
 	content = DeduplicateSections(content)
+	content = RepairAndDeduplicateListItems(content)
 
 	// 1. Remove trailing truncated characters (e.g. unclosed '<' or '</' or '\')
 	for {
@@ -485,6 +486,7 @@ func isClimateOrOceanTopic(title, content string) bool {
 	return false
 }
 
+
 // PurgeGenericPlaceholderTables cleans up generic IT / RFC placeholder rows from tables
 // if the article topic is non-technical (e.g. climate, oceanography, biology).
 func PurgeGenericPlaceholderTables(content, title string) string {
@@ -521,7 +523,7 @@ func PurgeGenericPlaceholderTables(content, title string) string {
 	return content
 }
 
-var reTechWords = regexp.MustCompile(`(?i)\b(ia|git|ssh|api|code|algo|linux|btrfs|docker|kubernetes|devops|cloud|serveur|serveurs|server|servers|python|bash|golang|rust|javascript|sql|microservices|frontend|backend)\b`)
+var reTechWords = regexp.MustCompile(`(?i)\b(ia|git|ssh|api|code source|codage|programmation|algo|algorithme|linux|btrfs|docker|kubernetes|devops|cloud|serveur|serveurs|server|servers|python|bash|golang|rust|javascript|sql|microservices|frontend|backend)\b`)
 
 // IsTechTopic checks whether the article topic is technical (software, IT, devops) or scientific/general.
 func IsTechTopic(title, content string) bool {
@@ -529,6 +531,8 @@ func IsTechTopic(title, content string) bool {
 	nonTechKeywords := []string{
 		"climat", "glaciaire", "océan", "mer ", "calotte", "thermohaline", "amoc", "aabw",
 		"écolog", "biodiversité", "biolog", "géolog", "planétaire", "atmosphèr",
+		"musique", "musicolog", "herméneutique", "philosoph", "sémiologie", "pop expérimentale",
+		"littérat", "poésie", "cinéma", "esthétique", "psycholog", "sociolog", "histoire",
 	}
 	for _, nkw := range nonTechKeywords {
 		if strings.Contains(lowerTitle, nkw) {
@@ -565,6 +569,7 @@ func IsTechTopic(title, content string) bool {
 
 	return false
 }
+
 
 func isTechTopic(title, content string) bool {
 	return IsTechTopic(title, content)
@@ -714,9 +719,10 @@ $1`
 	// 6. Tables
 	content = PurgeGenericPlaceholderTables(content, title)
 
-	// 7. Purge any leaked review metadata and deduplicate duplicate sections
+	// 7. Purge any leaked review metadata and deduplicate duplicate sections/list items
 	content = PurgeLeakedReviewMeta(content, title)
 	content = DeduplicateSections(content)
+	content = RepairAndDeduplicateListItems(content)
 
 	return content
 }
@@ -857,4 +863,235 @@ func DeduplicateSections(content string) string {
 	}
 
 	return result
+}
+
+var (
+	reConclusionHeading = regexp.MustCompile(`(?is)<h[2-4]\b[^>]*>[^<]*(?:conclusion|perspectives|synthèse\s+finale|en\s+résumé|bilan)[^<]*</h[2-4]>`)
+	reTrailingHeading   = regexp.MustCompile(`(?is)<h[1-6]\b[^>]*>[^<]*</h[1-6]>\s*$`)
+	reContentDelim      = regexp.MustCompile(`(?i)---(?:REVIEWED_)?CONTENT---`)
+)
+
+// HasConclusionSection reports whether an HTML article includes an explicit conclusion heading.
+func HasConclusionSection(html string) bool {
+	return reConclusionHeading.MatchString(html)
+}
+
+// IsArticleHTMLTruncated inspects a raw LLM article output (before CleanToSemanticHTML wraps it)
+// and returns true if the HTML shows clear structural signs of mid-stream truncation:
+// unclosed <article>, unclosed HTML tag at EOF, unclosed block tags (<table>, <pre>, <ul>, <ol>, <p>, <h2/3>),
+// trailing dangling heading, or abrupt mid-sentence ending without </article>.
+func IsArticleHTMLTruncated(raw string) bool {
+	body := strings.TrimSpace(raw)
+	if body == "" {
+		return false
+	}
+
+	// If delimited output (---CONTENT--- / ---REVIEWED_CONTENT---), inspect the HTML section only.
+	if loc := reContentDelim.FindStringIndex(body); loc != nil {
+		body = strings.TrimSpace(body[loc[1]:])
+	}
+	// Strip trailing markdown fence if wrapped
+	if strings.HasPrefix(body, "```") {
+		if nl := strings.IndexByte(body, '\n'); nl != -1 {
+			body = strings.TrimSpace(body[nl+1:])
+		}
+		body = strings.TrimSpace(strings.TrimSuffix(body, "```"))
+	}
+	if body == "" {
+		return true
+	}
+
+	lower := strings.ToLower(body)
+
+	// 1. Dangling tag/escape fragments at EOF
+	if strings.HasSuffix(body, "<") || strings.HasSuffix(body, "</") || strings.HasSuffix(body, "\\") {
+		return true
+	}
+	if lastLT, lastGT := strings.LastIndexByte(body, '<'), strings.LastIndexByte(body, '>'); lastLT > lastGT {
+		return true
+	}
+
+	// 2. Opened <article> without closing </article>
+	if strings.Contains(lower, "<article") && !strings.Contains(lower, "</article>") {
+		return true
+	}
+
+	// 3. Unclosed block tags near the end
+	hasUnclosedBlock := func(openPrefix, closeTag string) bool {
+		openIdx := strings.LastIndex(lower, openPrefix)
+		if openIdx == -1 {
+			return false
+		}
+		return !strings.Contains(lower[openIdx:], closeTag)
+	}
+	if hasUnclosedBlock("<table", "</table>") ||
+		hasUnclosedBlock("<pre", "</pre>") ||
+		hasUnclosedBlock("<ul", "</ul>") ||
+		hasUnclosedBlock("<ol", "</ol>") ||
+		hasUnclosedBlock("<h2", "</h2>") ||
+		hasUnclosedBlock("<h3", "</h3>") ||
+		hasUnclosedBlock("<p>", "</p>") ||
+		hasUnclosedBlock("<p ", "</p>") {
+		return true
+	}
+
+	// 4. Article stops immediately on a heading with no body text after it
+	bodyNoCloseArticle := strings.TrimSpace(strings.TrimSuffix(body, "</article>"))
+	if reTrailingHeading.MatchString(bodyNoCloseArticle) {
+		return true
+	}
+
+	// 5. Long HTML output lacking </article> and ending mid-sentence (not on a block close or terminal punctuation)
+	if len(body) > 500 && strings.Contains(lower, "<p") && !strings.Contains(lower, "</article>") {
+		if !strings.HasSuffix(body, ">") {
+			plainTail := strings.TrimSpace(StripHTML(body))
+			if plainTail != "" &&
+				!strings.HasSuffix(plainTail, ".") &&
+				!strings.HasSuffix(plainTail, "!") &&
+				!strings.HasSuffix(plainTail, "?") &&
+				!strings.HasSuffix(plainTail, "…") &&
+				!strings.HasSuffix(plainTail, "»") &&
+				!strings.HasSuffix(plainTail, `"`) &&
+				!strings.HasSuffix(plainTail, ")") {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+var (
+	reUnclosedLI = regexp.MustCompile(`(?is)(<li\b[^>]*>[^<\n]*(?:<(?:strong|em|code|sup|sub|a|span)\b[^>]*>.*?</(?:strong|em|code|sup|sub|a|span)>[^<\n]*)*)\r?\n\s*(<li\b)`)
+	reListItem   = regexp.MustCompile(`(?is)<li\b[^>]*>.*?</li>`)
+)
+
+// RepairAndDeduplicateListItems closes any unclosed <li> directly followed by another <li>
+// and removes consecutive duplicate or truncated-prefix <li> items (e.g. from LLM continuation splices).
+func RepairAndDeduplicateListItems(content string) string {
+	if !strings.Contains(strings.ToLower(content), "<li") {
+		return content
+	}
+	// 1. Close unclosed <li> followed immediately by another <li>
+	for {
+		updated := reUnclosedLI.ReplaceAllString(content, "$1</li>\n$2")
+		if updated == content {
+			break
+		}
+		content = updated
+	}
+
+	// 2. Deduplicate adjacent <li> items when one is identical to or a truncated prefix of the next
+	locs := reListItem.FindAllStringIndex(content, -1)
+	if len(locs) < 2 {
+		return content
+	}
+
+	drop := make(map[int]bool)
+	for i := 0; i < len(locs)-1; i++ {
+		if drop[i] {
+			continue
+		}
+		// Only compare genuinely adjacent <li> elements (only whitespace between them)
+		between := strings.TrimSpace(content[locs[i][1]:locs[i+1][0]])
+		if between != "" {
+			continue
+		}
+		t1 := strings.ToLower(strings.TrimSpace(StripHTML(content[locs[i][0]:locs[i][1]])))
+		t2 := strings.ToLower(strings.TrimSpace(StripHTML(content[locs[i+1][0]:locs[i+1][1]])))
+		if t1 == "" || t2 == "" {
+			continue
+		}
+		if t1 == t2 {
+			drop[i+1] = true
+		} else if len(t1) >= 20 && strings.HasPrefix(t2, t1) {
+			// First item was a truncated prefix of the second item (e.g. Gadamer list bug)
+			drop[i] = true
+		} else if len(t2) >= 20 && strings.HasPrefix(t1, t2) {
+			drop[i+1] = true
+		}
+	}
+	if len(drop) == 0 {
+		return content
+	}
+
+	var b strings.Builder
+	cursor := 0
+	for i, loc := range locs {
+		if drop[i] {
+			b.WriteString(content[cursor:loc[0]])
+			cursor = loc[1]
+			// Also consume a single trailing newline if present
+			if cursor < len(content) && content[cursor] == '\r' {
+				cursor++
+			}
+			if cursor < len(content) && content[cursor] == '\n' {
+				cursor++
+			}
+		}
+	}
+	b.WriteString(content[cursor:])
+	return b.String()
+}
+
+// InferArticleCategory selects the most fitting French editorial category from title and content,
+// avoiding misclassifying humanities, music, science, health, or climate articles as "Technologies".
+func InferArticleCategory(title, content string) string {
+	lowerTitle := strings.ToLower(title)
+	lowerAll := strings.ToLower(title + " " + StripHTML(content))
+
+	score := func(titleWeight, bodyWeight int, keywords []string) int {
+		s := 0
+		for _, kw := range keywords {
+			if strings.Contains(lowerTitle, kw) {
+				s += titleWeight
+			} else if strings.Contains(lowerAll, kw) {
+				s += bodyWeight
+			}
+		}
+		return s
+	}
+
+	candidates := []struct {
+		name  string
+		score int
+	}{
+		{"Culture", score(5, 1, []string{
+			"musique", "musical", "musicolog", "pop ", "pop expérimentale", "herméneutique",
+			"philosoph", "sémiologie", "littérat", "cinéma", "poésie", "esthétique",
+			"acoustique", "résonance culturelle", "chanson", "art ", "histoire de l'art",
+		})},
+		{"Santé", score(5, 1, []string{
+			"santé", "médecin", "clinique", "thérapie", "psycholog", "stress", "neuroplasticité",
+			"cerveau", "sommeil", "maladie", "drépanocytose", "cancer", "immunolog", "cortisol",
+		})},
+		{"Environnement", score(5, 1, []string{
+			"climat", "océan", "glaciaire", "calotte", "thermohaline", "amoc", "écolog",
+			"biodiversité", "écosystème", "faune", "flore", "renard", "forêt", "réchauffement",
+		})},
+		{"Sciences", score(4, 1, []string{
+			"physique", "quantique", "exoplanète", "astrophysique", "biologie", "épigénétique",
+			"génome", "crispr", "chimie", "mathémat", "géolog", "évolution", "biosignature",
+			"vortex", "hydrodynamique",
+		})},
+		{"Société", score(4, 1, []string{
+			"société", "éthique", "prêt immobilier", "économ", "financier", "politique",
+			"droit", "éducation", "mémoire collective", "travail", "urbanisme",
+		})},
+		{"Technologies", score(4, 1, []string{
+			"logiciel", "linux", "devops", "kubernetes", "docker", "cloud", "serveur",
+			"cybersécur", "intelligence artificielle", "llm", "robotique", "algorithme",
+			"système d'exploitation", "btrfs", "microprocesseur", "réseau", "programmation",
+		})},
+	}
+
+	bestName := "Technologies"
+	bestScore := 0
+	for _, c := range candidates {
+		if c.score > bestScore {
+			bestScore = c.score
+			bestName = c.name
+		}
+	}
+	return bestName
 }

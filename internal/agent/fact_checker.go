@@ -188,6 +188,10 @@ func (f *FactCheckerAgent) resolveModel() *fcModel {
 }
 
 func (m *fcModel) generate(ctx context.Context, system, user string, maxTokens int) (string, error) {
+	return m.generateWithProfile(ctx, llm.ProfileAnalytical, system, user, maxTokens)
+}
+
+func (m *fcModel) generateWithProfile(ctx context.Context, profile llm.ExecutionProfile, system, user string, maxTokens int) (string, error) {
 	msgs := []llm.Message{
 		{Role: llm.RoleSystem, Content: system},
 		{Role: llm.RoleUser, Content: user},
@@ -198,14 +202,15 @@ func (m *fcModel) generate(ctx context.Context, system, user string, maxTokens i
 	useFallback := m.degraded && m.fallback != nil
 	m.mu.Unlock()
 
+	profileCtx := llm.WithProfile(ctx, profile)
 	if !useFallback {
 		var lastErr error
 		if !primaryDegraded {
 			for attempt := 0; attempt < 2; attempt++ {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
+				if profileCtx.Err() != nil {
+					return "", profileCtx.Err()
 				}
-				res, err := llm.GenerateWithTokens(ctx, m.primary, msgs, maxTokens)
+				res, err := llm.GenerateWithTokens(profileCtx, m.primary, msgs, maxTokens)
 				if err == nil {
 					return res, nil
 				}
@@ -260,7 +265,7 @@ func (m *fcModel) generate(ctx context.Context, system, user string, maxTokens i
 		m.mu.Unlock()
 		fmt.Printf("[FactChecker] Modèle distant %s indisponible (%v), repli transparent sur le modèle local pour poursuivre la validation.\n", m.label, lastErr)
 	}
-	return llm.GenerateWithTokens(ctx, m.fallback, msgs, maxTokens)
+	return llm.GenerateWithTokens(profileCtx, m.fallback, msgs, maxTokens)
 }
 
 func (m *fcModel) isDegraded() bool {
@@ -297,10 +302,10 @@ TEXTE (balises HTML retirées) :
 
 Extrais au maximum %d AFFIRMATIONS FACTUELLES VÉRIFIABLES (les plus déterminantes pour la véracité et la rigueur scientifique de l'article) :
 - causalités physiques, climatiques ou géophysiques majeures (mécanismes d'impact, dynamique des systèmes) ;
-- terminologie spécialisée et vocabulaire technique (attention particulière aux calques ou mauvaises traductions de l'anglais, néologismes) ;
+- terminologie spécialisée et vocabulaire disciplinaire exact (attention aux calques de l'anglais et aux néologismes hybrides erronés, ex. « niveau neutique » au lieu de « niveau neutre ») ;
 - chiffres, statistiques, dates, unités, ordres de grandeur ;
-- noms propres : organismes, projets, produits, études, publications, lois, normes, acronymes ;
-- attributions (« X a démontré / publié Y ») et citations.
+- noms propres : organismes, projets, produits, études, titres exacts d'ouvrages (éditions françaises et anglaises), numéros de revues, albums et techniques de production musicale ;
+- attributions (« X a démontré / publié Y en telle année ») et citations.
 Ignore : opinions subjectives, transitions rhétoriques pures, et la section tableau de sources (traitée à part).
 
 Pour chaque affirmation, sois TRÈS CONCIS :
@@ -324,7 +329,7 @@ PREUVES QUE TU AS COLLECTÉES TOI-MÊME SUR LE WEB :
 
 Rends un verdict parmi :
 - "confirmé" : les preuves soutiennent l'affirmation telle qu'écrite. Pour les chiffres, statistiques, dates, noms propres, entreprises, théories et attributions de découvertes, des preuves documentaires écrites sont STRICTEMENT OBLIGATOIRES (un simple « fait notoire » sans preuve web ne suffit pas) ;
-- "imprécis" : globalement juste mais un détail est inexact, exagéré, mal attribué, daté, trompeur, ou utilise une terminologie impropre (calque de l'anglais comme « broutage de sel » pour « rejet de saumure », mot forgé comme « mergelé » pour « banquise », confusion entre plongée convective et remontée d'eau / upwelling, ou traduction approximative d'université comme « Université du Japon à Kyoto » au lieu de « Université de Kyoto ») ;
+- "imprécis" : globalement juste mais un détail est inexact, exagéré, mal attribué, daté (ex. mauvaise année d'édition d'un livre, titre d'édition anglaise inventé, mauvais nom/numéro de revue, anachronisme sur un album ou une technique d'enregistrement), trompeur, ou utilise une terminologie impropre (calque de l'anglais comme « broutage de sel » pour « rejet de saumure », mot forgé comme « mergelé » pour « banquise » ou « neutique » pour « neutre », confusion entre plongée convective et remontée d'eau / upwelling, ou traduction approximative d'université comme « Université du Japon à Kyoto » au lieu de « Université de Kyoto ») ;
 - "faux" : les preuves contredisent l'affirmation, OU affirmation physique/scientifique extraordinaire sans aucun fondement dans la littérature scientifique (hallucination de l'IA, ex: déplacement du pôle Nord géographique par arrêt océanique, dérive des plaques tectoniques induite par la circulation thermohaline), OU contradiction biologique majeure (ex: affirmer que le base editing ou le prime editing nécessitent des cassures double-brin / DSB, alors qu'ils utilisent une nCas9/dCas9 précisément pour NE PAS induire de DSB), OU entité d'entreprise fictive / chimérique (ex: « ExaCell Therapeutics » est une hallucination issue du médicament « exa-cel » / Casgevy dont les véritables promoteurs sont Vertex Pharmaceuticals et CRISPR Therapeutics) ;
 - "non vérifiable" : affirmation d'ordre anecdotique où les preuves sont muettes. Si l'affirmation prétend décrire un fait scientifique, une entreprise, des chiffres ou une causalité technique sans aucune preuve tangible, exige son retrait impératif en fournissant une correction de suppression "[SUPPRIMER]" ou une formulation neutre sans chiffre invérifié.
 
@@ -614,7 +619,7 @@ func (f *FactCheckerAgent) extractClaims(ctx context.Context, model *fcModel, ti
 		if len([]rune(shortText)) > 12000 {
 			shortText = string([]rune(shortText)[:12000])
 		}
-		resRetry, errRetry := model.generate(ctx, factCheckerSystem, fmt.Sprintf(claimExtractionPrompt, title, shortText, f.maxClaims), 4096)
+		resRetry, errRetry := model.generate(ctx, factCheckerSystem, fmt.Sprintf(claimExtractionPrompt, title, shortText, f.maxClaims), 6144)
 		if errRetry != nil {
 			return nil, fmt.Errorf("réponse JSON invalide : %w", err)
 		}
@@ -685,15 +690,20 @@ func (f *FactCheckerAgent) verifyClaim(ctx context.Context, model *fcModel, c ex
 	if strings.TrimSpace(evidence) == "" {
 		evidence = "(Aucun résultat de recherche n'a pu être obtenu.)"
 	}
-	res, err := model.generate(ctx, factCheckerSystem, fmt.Sprintf(claimVerdictPrompt, c.Claim, c.Excerpt, evidence), 1024)
+	prompt := fmt.Sprintf(claimVerdictPrompt, c.Claim, c.Excerpt, evidence)
+	res, err := model.generateWithProfile(ctx, llm.ProfileBalanced, factCheckerSystem, prompt, 3072)
 	if err != nil {
 		v.Evidence = fmt.Sprintf("Erreur du modèle : %v", err)
 		return v
 	}
 	var vj verdictJSON
-	if err := json.Unmarshal([]byte(fcExtractJSON(res, '{', '}')), &vj); err != nil {
-		v.Evidence = "Réponse du vérificateur illisible."
-		return v
+	if errUnmarshal := json.Unmarshal([]byte(fcExtractJSON(res, '{', '}')), &vj); errUnmarshal != nil {
+		// Retry once with reasoning disabled so thinking tokens can never starve or break JSON output.
+		retryRes, retryErr := model.generateWithProfile(ctx, llm.ProfileRealtime, factCheckerSystem, prompt, llm.DefaultVerdictMaxTokens)
+		if retryErr != nil || json.Unmarshal([]byte(fcExtractJSON(retryRes, '{', '}')), &vj) != nil {
+			v.Evidence = "Réponse du vérificateur illisible."
+			return v
+		}
 	}
 	v.Verdict = normalizeVerdict(vj.Verdict)
 	v.Evidence = strings.TrimSpace(vj.Evidence)
@@ -725,13 +735,17 @@ func (f *FactCheckerAgent) verifyReference(ctx context.Context, model *fcModel, 
 		v.Evidence = "Recherche indisponible : référence conservée."
 		return v
 	}
-	out, err := model.generate(ctx, factCheckerSystem, fmt.Sprintf(referenceVerdictPrompt, r.text, fcTruncate(res, 3500)), 512)
+	prompt := fmt.Sprintf(referenceVerdictPrompt, r.text, fcTruncate(res, 3500))
+	out, err := model.generateWithProfile(ctx, llm.ProfileBalanced, factCheckerSystem, prompt, llm.DefaultVerdictMaxTokens)
 	if err != nil {
 		return v
 	}
 	var vj verdictJSON
-	if err := json.Unmarshal([]byte(fcExtractJSON(out, '{', '}')), &vj); err != nil {
-		return v
+	if errUnmarshal := json.Unmarshal([]byte(fcExtractJSON(out, '{', '}')), &vj); errUnmarshal != nil {
+		retryOut, retryErr := model.generateWithProfile(ctx, llm.ProfileRealtime, factCheckerSystem, prompt, llm.DefaultRefCheckMaxTokens)
+		if retryErr != nil || json.Unmarshal([]byte(fcExtractJSON(retryOut, '{', '}')), &vj) != nil {
+			return v
+		}
 	}
 	v.Verdict = normalizeVerdict(vj.Verdict)
 	v.Evidence = strings.TrimSpace(vj.Evidence)
@@ -814,7 +828,7 @@ func (f *FactCheckerAgent) applyCorrection(ctx context.Context, model *fcModel, 
 		return content, false
 	}
 	res, err := model.generate(ctx, factCheckerSystem+"\nPour cette tâche, tu réponds avec du HTML et non du JSON.",
-		fmt.Sprintf(blockCorrectionPrompt, block, v.Verdict, v.Claim, v.Correction), 2048)
+		fmt.Sprintf(blockCorrectionPrompt, block, v.Verdict, v.Claim, v.Correction), llm.DefaultBlockFixMaxTokens)
 	if err != nil {
 		return content, false
 	}
@@ -882,14 +896,23 @@ func extractReferenceRows(content string) []referenceRow {
 	return rows
 }
 
-// removeEmptyTables drops tables whose body has no row left after reference removal.
+var (
+	reEmptyTableWrapper = regexp.MustCompile(`(?is)<div\s+class=["']table-responsive["'][^>]*>\s*</div>`)
+	reOrphanRefHeading  = regexp.MustCompile(`(?is)<h[2-4]\b[^>]*>[^<]*(?:référence|source|bibliographie)[^<]*</h[2-4]>\s*(</article>|$)`)
+)
+
+// removeEmptyTables drops tables whose body has no row left after reference removal
+// along with any now-empty table-responsive wrapper or orphaned trailing references heading.
 func removeEmptyTables(content string) string {
-	return reTable.ReplaceAllStringFunc(content, func(table string) string {
+	cleaned := reTable.ReplaceAllStringFunc(content, func(table string) string {
 		if m := reTBody.FindStringSubmatch(table); len(m) > 1 && len(reTR.FindAllString(m[1], -1)) == 0 {
 			return ""
 		}
 		return table
 	})
+	cleaned = reEmptyTableWrapper.ReplaceAllString(cleaned, "")
+	cleaned = reOrphanRefHeading.ReplaceAllString(cleaned, "$1")
+	return cleaned
 }
 
 // ---------- generic helpers ----------

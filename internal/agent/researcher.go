@@ -67,7 +67,7 @@ Réponds UNIQUEMENT en JSON :
 	for step := 1; step <= maxSteps; step++ {
 		fmt.Printf("[Researcher] Étape %d/%d...\n", step, maxSteps)
 
-		resp, err := r.llmProvider.Generate(ctx, messages)
+		resp, err := r.llmProvider.Generate(llm.WithProfile(ctx, llm.ProfileAnalytical), messages)
 		if err != nil {
 			return fmt.Sprintf("Erreur lors de la réflexion de recherche : %v", err)
 		}
@@ -242,7 +242,7 @@ Consignes de rédaction :
 		{Role: llm.RoleUser, Content: userPrompt},
 	}
 
-	report, err := r.llmProvider.Generate(ctx, messages)
+	report, err := llm.GenerateWithContinuation(llm.WithProfile(ctx, llm.ProfileDeepAnalytical), r.llmProvider, messages, llm.DefaultAuditMaxTokens, nil)
 	if err != nil {
 		fmt.Printf("[Researcher] Erreur lors de la génération du rapport final : %v\n", err)
 		return strings.TrimSpace(scratchpad) // Fallback: return raw notes if LLM fails

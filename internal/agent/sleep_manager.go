@@ -419,10 +419,17 @@ Réponds UNIQUEMENT avec un JSON valide, sans commentaires, de ce format :
 			importance = 0.5
 		}
 		source := "conversation"
+		unverifiedSelfOutput := false
 		if strings.EqualFold(entry.Origin, "pixel") || strings.HasPrefix(entry.ActionSummary, "J'ai ") || strings.HasPrefix(entry.ActionSummary, "Je ") {
 			source = "self_expression"
+			unverifiedSelfOutput = true
+		} else if memory.IsSelfGeneratedMemory(source, title, entry.ActionSummary) {
+			unverifiedSelfOutput = true
 		}
-		s.ltm.StoreMemory(ctx, entry.Category, source, title, entry.ActionSummary, entry.Keywords, embedding, importance)
+		if unverifiedSelfOutput {
+			log.Printf("[SleepManager] Consolidation avec marqueur épistémique unverified_self_output=true : %q", title)
+		}
+		s.ltm.StoreMemoryWithMeta(ctx, entry.Category, source, title, entry.ActionSummary, entry.Keywords, embedding, importance, unverifiedSelfOutput)
 		if s.selfAwareness != nil {
 			_ = s.selfAwareness.RecordLearning(ctx, SelfLearningEvent{
 				Topic:      title,
@@ -568,12 +575,16 @@ Réponds UNIQUEMENT avec un objet JSON strictement valide du format suivant :
 	}
 
 	source := "conversation"
+	unverifiedSelfOutput := false
 	if strings.EqualFold(result.Origin, "pixel") || strings.HasPrefix(result.ActionSummary, "J'ai ") || strings.HasPrefix(result.ActionSummary, "Je ") {
 		source = "self_expression"
+		unverifiedSelfOutput = true
+	} else if memory.IsSelfGeneratedMemory(source, title, result.ActionSummary) {
+		unverifiedSelfOutput = true
 	}
 
-	// Sauvegarder dans la LTM
-	s.ltm.StoreMemory(ctx, result.Category, source, title, result.ActionSummary, result.Tags, embedding, importance)
+	// Sauvegarder dans la LTM avec marqueur unverified_self_output pour toute auto-production de Pixel
+	s.ltm.StoreMemoryWithMeta(ctx, result.Category, source, title, result.ActionSummary, result.Tags, embedding, importance, unverifiedSelfOutput)
 	if s.selfAwareness != nil {
 		_ = s.selfAwareness.RecordLearning(ctx, SelfLearningEvent{
 			Topic:      title,

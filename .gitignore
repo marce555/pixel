@@ -21,6 +21,7 @@ __pycache__/
 *$py.class
 .pytest_cache/
 skills/**/.cache/
+skills/**/.state/
 
 # Environment, Secrets & Keys
 .env
@@ -65,6 +66,7 @@ webcam_temp_*
 # Scratch & Temporary Testing Folders
 scratch/
 tmp/
+delta_snapshots/
 *.log
 *.bak
 

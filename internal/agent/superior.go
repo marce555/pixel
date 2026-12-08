@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/marce555/pixel/internal/deltatracker"
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
 	"github.com/marce555/pixel/internal/resourceagent"
@@ -46,6 +47,9 @@ type SuperiorAgent struct {
 	deviceBroadcaster DeviceBroadcaster
 	phoneStateOnce    sync.Once
 	phoneState        *PhoneBridgeState
+	toolsInitOnce     sync.Once
+	deltaTracker      *deltatracker.Tracker
+	errorLedger       *memory.ErrorLedger
 
 	activeClientMu sync.RWMutex
 	activeClient   string // "pc" (default) or "android" / "mobile"
@@ -3316,8 +3320,7 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 
 		chatProfile := SelectChatProfile(input)
 		fmt.Printf("[LLM Routing] Chat profil sélectionné : %s (len=%d runes)\n", chatProfile, len([]rune(input)))
-		stream, streamErrs := a.llmProvider.GenerateStream(llm.WithSlotID(llm.WithProfile(ctx, chatProfile), llm.SlotChat), messages)
-		streamWithFirstVisible(ctx, stream, streamErrs, out, errs, signalReady)
+		a.runInteractiveChatWithTools(ctx, input, chatProfile, messages, out, errs, signalReady)
 	}()
 
 	return out, bridgeChan, errs

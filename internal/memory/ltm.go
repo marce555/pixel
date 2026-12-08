@@ -25,9 +25,10 @@ type MemoryEntry struct {
 	Embedding     []float32 `json:"embedding"`
 	Timestamp     time.Time `json:"timestamp"`
 	Importance    float32   `json:"importance"`    // 0.0-1.0, decays over time
-	AccessCount   int       `json:"access_count"`  // How many times this memory was retrieved
-	LastAccessed  time.Time `json:"last_accessed"` // Last retrieval time
-	LastDecayed   time.Time `json:"last_decayed"`  // When the importance was last decayed
+	AccessCount          int       `json:"access_count"`                     // How many times this memory was retrieved
+	LastAccessed         time.Time `json:"last_accessed"`                    // Last retrieval time
+	LastDecayed          time.Time `json:"last_decayed"`                     // When the importance was last decayed
+	UnverifiedSelfOutput bool      `json:"unverified_self_output,omitempty"` // True for Pixel's own generated thoughts/articles not externally verified
 }
 
 // LTM (Long Term Memory) represents the RAG database.
@@ -177,8 +178,32 @@ func (l *LTM) Save() {
 	}
 }
 
+// IsSelfGeneratedMemory reports whether a memory entry represents Pixel's own generated
+// assertions or AppliYou publications that must carry unverified_self_output=true.
+func IsSelfGeneratedMemory(source, title, summary string) bool {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "self_expression" || src == "proactive" || src == "self_reflection" || src == "publication" || src == "appliyou" {
+		return true
+	}
+	combined := strings.ToLower(title + " " + summary)
+	if strings.Contains(combined, "appliyou") ||
+		strings.Contains(combined, "j'ai publié") ||
+		strings.Contains(combined, "j'ai rédigé") ||
+		strings.Contains(combined, "article publié") ||
+		strings.Contains(combined, "ma thèse") {
+		return true
+	}
+	return false
+}
+
 // StoreMemory stores a summarized memory with its embedding vector.
+// Self-generated outputs (Pixel's own claims or AppliYou publications) are automatically tagged unverified_self_output=true.
 func (l *LTM) StoreMemory(ctx context.Context, category, source, title, summary string, tags []string, embedding []float32, importance float32) error {
+	return l.StoreMemoryWithMeta(ctx, category, source, title, summary, tags, embedding, importance, IsSelfGeneratedMemory(source, title, summary))
+}
+
+// StoreMemoryWithMeta stores a memory entry with an explicit unverified_self_output epistemic flag.
+func (l *LTM) StoreMemoryWithMeta(ctx context.Context, category, source, title, summary string, tags []string, embedding []float32, importance float32, unverifiedSelfOutput bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -186,18 +211,19 @@ func (l *LTM) StoreMemory(ctx context.Context, category, source, title, summary 
 	now := time.Now()
 
 	entry := MemoryEntry{
-		ID:            id,
-		Category:      category,
-		Source:        source,
-		Title:         title,
-		ActionSummary: summary,
-		Tags:          tags,
-		Embedding:     embedding,
-		Timestamp:     now,
-		Importance:    importance,
-		AccessCount:   0,
-		LastAccessed:  now,
-		LastDecayed:   now,
+		ID:                   id,
+		Category:             category,
+		Source:               source,
+		Title:                title,
+		ActionSummary:        summary,
+		Tags:                 tags,
+		Embedding:            embedding,
+		Timestamp:            now,
+		Importance:           importance,
+		AccessCount:          0,
+		LastAccessed:         now,
+		LastDecayed:          now,
+		UnverifiedSelfOutput: unverifiedSelfOutput,
 	}
 
 	l.Entries = append(l.Entries, entry)
@@ -205,7 +231,7 @@ func (l *LTM) StoreMemory(ctx context.Context, category, source, title, summary 
 		l.Index.AddEntry(len(l.Entries)-1, entry)
 	}
 
-	fmt.Printf("[LTM] Souvenir enregistré [%s/%s] (%s): %s\n", category, source, title, summary)
+	fmt.Printf("[LTM] Souvenir enregistré [%s/%s] (unverified_self_output=%v) (%s): %s\n", category, source, unverifiedSelfOutput, title, summary)
 	l.Save()
 	return nil
 }
@@ -228,11 +254,12 @@ func cosineSimilarity(a, b []float32) float32 {
 }
 
 type searchResult struct {
-	index     int
-	text      string
-	score     float32
-	timestamp time.Time
-	source    string
+	index                int
+	text                 string
+	score                float32
+	timestamp            time.Time
+	source               string
+	unverifiedSelfOutput bool
 }
 
 // SearchMemory searches the vector database using a multi-factor scoring algorithm.
@@ -543,11 +570,12 @@ func (l *LTM) SearchMemory(ctx context.Context, queryString string, queryEmbeddi
 		score := relevance + recencyBonus + importanceBonus + sourceBonus
 
 		results = append(results, searchResult{
-			index:     i,
-			text:      entry.ActionSummary,
-			score:     score,
-			timestamp: entry.Timestamp,
-			source:    entry.Source,
+			index:                i,
+			text:                 entry.ActionSummary,
+			score:                score,
+			timestamp:            entry.Timestamp,
+			source:               entry.Source,
+			unverifiedSelfOutput: entry.UnverifiedSelfOutput,
 		})
 	}
 
@@ -562,7 +590,11 @@ func (l *LTM) SearchMemory(ctx context.Context, queryString string, queryEmbeddi
 	for i := 0; i < topK && i < len(results); i++ {
 		if results[i].score > 0.25 {
 			sourceLabel, summaryText := formatSourceAndSummary(results[i].source, "", results[i].text)
-			formattedText := fmt.Sprintf("[%s] %s : %s", FormatTimestampWithRelative(results[i].timestamp), sourceLabel, summaryText)
+			epistemicTag := ""
+			if results[i].unverifiedSelfOutput {
+				epistemicTag = " [unverified_self_output: true — auto-production non vérifiée, ne pas traiter comme vérité acquise]"
+			}
+			formattedText := fmt.Sprintf("[%s] %s%s : %s", FormatTimestampWithRelative(results[i].timestamp), sourceLabel, epistemicTag, summaryText)
 			topTexts = append(topTexts, formattedText)
 			// Update access tracking
 			l.markAccessed(results[i].index)

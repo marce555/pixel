@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -14,7 +15,9 @@ import (
 	"time"
 
 	"github.com/marce555/pixel/internal/llm"
+	"github.com/marce555/pixel/internal/memory"
 	"github.com/marce555/pixel/internal/scheduler"
+	"github.com/marce555/pixel/internal/skills"
 )
 
 // FactSearcher is the set of web tools the fact-checker uses to gather its OWN evidence.
@@ -34,17 +37,29 @@ type FactSearcher interface {
 //
 // Cycle: 1) claim extraction → 2) investigation (web) → 3) verdict per claim → 4) targeted corrections.
 type FactCheckerAgent struct {
-	provider    llm.Provider // writer's provider (adaptive), used to resolve the cloud model and as fallback
-	searcher    FactSearcher
-	maxClaims   int
-	maxRefs     int
-	rejectRatio float64
-	forceLocal  bool
+	provider     llm.Provider // writer's provider (adaptive), used to resolve the cloud model and as fallback
+	searcher     FactSearcher
+	skillManager *skills.SkillManager
+	errorLedger  *memory.ErrorLedger
+	maxClaims    int
+	maxRefs      int
+	rejectRatio  float64
+	forceLocal   bool
 
 	// overridable for tests
 	primaryOverride llm.Provider
 	labelOverride   string
 	concurrency     int
+}
+
+// SetSkillManager attaches SkillManager so FactCheckerAgent can cross-check scientific claims via academic_radar.
+func (f *FactCheckerAgent) SetSkillManager(sm *skills.SkillManager) {
+	f.skillManager = sm
+}
+
+// SetErrorLedger attaches the persistent ErrorLedger to record invalidated/corrected claims automatically.
+func (f *FactCheckerAgent) SetErrorLedger(el *memory.ErrorLedger) {
+	f.errorLedger = el
 }
 
 // NewFactCheckerAgent builds the fact-checker. Configuration (env):
@@ -184,7 +199,72 @@ func (f *FactCheckerAgent) resolveModel() *fcModel {
 		}
 		m.fallback = f.provider
 	}
+
+	// Si aucun modèle cloud n'est disponible (ou si mode local), tenter d'abord un second modèle local
+	// distinct (ex: Qwen3.5-9B sur :52625 quand le rédacteur est Qwen4-35B-A3B sur :52627) afin de briser
+	// la circularité des poids.
+	if altProv, altLabel := f.resolveDistinctLocalReviewer(); altProv != nil {
+		if apiKey == "" || f.forceLocal {
+			m.primary = altProv
+			m.label = altLabel
+			m.fallback = f.provider
+		} else {
+			// Utiliser le modèle local distinct comme repli prioritaire avant le modèle rédacteur
+			m.fallback = altProv
+		}
+	}
 	return m
+}
+
+func isLocalEndpointReachable(baseURL string) bool {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if u == "" {
+		return false
+	}
+	client := &http.Client{Timeout: 450 * time.Millisecond}
+	resp, err := client.Get(u + "/models")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 500
+}
+
+func (f *FactCheckerAgent) resolveDistinctLocalReviewer() (llm.Provider, string) {
+	altURL := strings.TrimSpace(os.Getenv("PIXEL_FACTCHECK_ALT_LOCAL_URL"))
+	altModel := strings.TrimSpace(os.Getenv("PIXEL_FACTCHECK_ALT_LOCAL_MODEL"))
+
+	// Auto-détection d'un second serveur local distinct si non explicitement configuré
+	if altURL == "" && altModel == "" {
+		writerURL := strings.TrimSpace(os.Getenv("PIXEL_QWEN4_URL"))
+		if writerURL == "" {
+			writerURL = "http://127.0.0.1:52627/v1"
+		}
+		candidateURL := strings.TrimSpace(os.Getenv("PIXEL_QWEN35_URL"))
+		if candidateURL == "" {
+			candidateURL = "http://127.0.0.1:52625/v1"
+		}
+		candidateModel := strings.TrimSpace(os.Getenv("PIXEL_QWEN35_MODEL"))
+		if candidateModel == "" {
+			candidateModel = "qwen3.5:9b"
+		}
+		if candidateURL != writerURL && isLocalEndpointReachable(candidateURL) {
+			altURL = candidateURL
+			altModel = candidateModel
+		}
+	} else if altURL != "" && !isLocalEndpointReachable(altURL) {
+		fmt.Printf("[FactChecker] Modèle local alternatif configuré (%s) injoignable.\n", altURL)
+		return nil, ""
+	}
+
+	if altURL == "" || altModel == "" {
+		return nil, ""
+	}
+	p := llm.NewOpenAICompatibleProvider(altURL, "local", altModel, "")
+	p.SetTemperature(0.1)
+	label := fmt.Sprintf("%s (modèle local indépendant)", altModel)
+	fmt.Printf("[FactChecker] Rupture de circularité : modèle local distinct sélectionné (%s @ %s).\n", altModel, altURL)
+	return p, label
 }
 
 func (m *fcModel) generate(ctx context.Context, system, user string, maxTokens int) (string, error) {
@@ -598,6 +678,32 @@ func (f *FactCheckerAgent) Check(ctx context.Context, title, content string, log
 	}
 	logf(fmt.Sprintf("🔎 Verdict du vérificateur : %s – %s", report.Verdict, report.Summary))
 
+	// Consignation automatique des affirmations invalidées ou imprécises dans error_ledger
+	if f.errorLedger != nil {
+		for _, v := range verdicts {
+			if v.Verdict == scheduler.ClaimFalse || v.Verdict == scheduler.ClaimImprecise {
+				sev := "imprecise"
+				if v.Verdict == scheduler.ClaimFalse {
+					sev = "false"
+				}
+				status := "open"
+				if v.Applied {
+					status = "corrected"
+				}
+				_, _ = f.errorLedger.Record(memory.ErrorLedgerEntry{
+					ArticleTitle:     title,
+					InvalidatedClaim: v.Claim,
+					Correction:       v.Correction,
+					Reason:           v.Evidence,
+					SourceURL:        v.SourceURL,
+					DetectedBy:       "FactCheckerAgent (" + report.Model + ")",
+					Severity:         sev,
+					Status:           status,
+				})
+			}
+		}
+	}
+
 	return report, corrected, nil
 }
 
@@ -677,6 +783,21 @@ func (f *FactCheckerAgent) gatherEvidence(query string, wiki bool, addVisited fu
 			addVisited("https://fr.wikipedia.org/ (" + query + ")")
 		}
 	}
+	// Recoupement primaire académique (OpenAlex / arXiv / PubMed / CrossRef) si le skill est disponible
+	if f.skillManager != nil && f.skillManager.IsResearchCapable("academic_radar") {
+		acadCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		acadRes, err := f.skillManager.ExecuteSkill(acadCtx, "academic_radar", query+" --top 3")
+		cancel()
+		if err == nil && strings.TrimSpace(acadRes) != "" &&
+			!strings.HasPrefix(strings.TrimSpace(acadRes), "Aucune étude") &&
+			!strings.HasPrefix(strings.TrimSpace(acadRes), "Erreur") {
+			b.WriteString("\n[SOURCES ACADÉMIQUES PRIMAIRES (academic_radar)]\n" + fcTruncate(acadRes, 3000) + "\n")
+			addVisited("academic_radar://" + query)
+			if firstURL == "" {
+				firstURL = firstHTTPURL(acadRes)
+			}
+		}
+	}
 	return b.String(), firstURL
 }
 
@@ -687,8 +808,14 @@ func (f *FactCheckerAgent) verifyClaim(ctx context.Context, model *fcModel, c ex
 		return v
 	}
 	evidence, firstURL := f.gatherEvidence(c.Query, true, addVisited)
-	if strings.TrimSpace(evidence) == "" {
-		evidence = "(Aucun résultat de recherche n'a pu être obtenu.)"
+	hasExternalEvidence := strings.TrimSpace(evidence) != ""
+	if !hasExternalEvidence {
+		// Garde-fou anti-circularité : sans aucune source primaire externe, il est interdit
+		// de valider une affirmation uniquement sur les poids paramétriques du LLM.
+		fmt.Printf("[FactChecker] Aucune source primaire externe pour %q -> validation bloquée (non vérifiable).\n", fcTruncate(c.Claim, 80))
+		v.Verdict = scheduler.ClaimUnverifiable
+		v.Evidence = "Recoupement externe impossible (aucune source primaire web/académique récupérée) : validation paramétrique refusée."
+		return v
 	}
 	prompt := fmt.Sprintf(claimVerdictPrompt, c.Claim, c.Excerpt, evidence)
 	res, err := model.generateWithProfile(ctx, llm.ProfileBalanced, factCheckerSystem, prompt, 3072)

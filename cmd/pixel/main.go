@@ -11,6 +11,7 @@ import (
 
 	"github.com/marce555/pixel/internal/agent"
 	"github.com/marce555/pixel/internal/api"
+	"github.com/marce555/pixel/internal/deltatracker"
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
 	"github.com/marce555/pixel/internal/resourceagent"
@@ -222,6 +223,10 @@ func main() {
 
 	skillManager := skills.NewSkillManager(codeProvider, "skills")
 	webResearcher.SetSkillManager(skillManager)
+	deltaTracker := deltatracker.NewTracker("delta_snapshots")
+	errorLedger := memory.NewErrorLedger("pixel_error_ledger.json")
+	factCheckerAgent.SetSkillManager(skillManager)
+	factCheckerAgent.SetErrorLedger(errorLedger)
 	taskScheduler.RegisterHandler("build_skill", skills.NewBuildSkillHandlerWithBroadcaster(skillManager, eventHub))
 
 	taskScheduler.Start(ctx)
@@ -250,6 +255,8 @@ func main() {
 	superior.SetVoiceBridge(voiceBridge)
 	superior.SetSleepManager(sleepManager)
 	superior.SetDeviceBroadcaster(eventHub)
+	superior.SetDeltaTracker(deltaTracker)
+	superior.SetErrorLedger(errorLedger)
 
 	sleepManager.SetSelfAwareness(selfAwareness)
 

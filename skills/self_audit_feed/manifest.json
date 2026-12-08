@@ -1,0 +1,7 @@
+{
+  "name": "self_audit_feed",
+  "category": "research",
+  "research_capable": true,
+  "description": "Fil réflexif différentiel renvoyant à Pixel ses propres publications AppliYou, ses brouillons rejetés/corrigés (Reviewer, FactChecker, BibliographicAuditor), son journal de chimères bibliographiques (citations_hallucinations.log) et ses schémas d'erreurs récurrents.",
+  "router_instructions": "Utilise 'skill_self_audit_feed' dès que l'utilisateur ou Pixel demande un retour sur ses propres erreurs, ce qui a été corrigé ou rejeté dans ses articles AppliYou, ses hallucinations bibliographiques passées, son auto-audit éditorial ou son historique de corrections. Mets 'delta', 'summary' ou 'patterns' dans 'query'."
+}

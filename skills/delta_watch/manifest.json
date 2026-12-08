@@ -1,0 +1,7 @@
+{
+  "name": "delta_watch",
+  "category": "research",
+  "research_capable": true,
+  "description": "Veille différentielle persistante (ne remonte que les deltas depuis le dernier passage) sur 4 sources primaires : préprints (arXiv, bioRxiv, OpenAlex/SSRN), textes réglementaires/juridiques (EUR-Lex JOUE, EU AI Office, CNIL, Vie-publique), séries chiffrées & courbes (Eurostat Euribor/OAT/Inflation/Chômage, DVF immobilier par commune) et code/architectures (GitHub releases & trending, Hugging Face).",
+  "router_instructions": "Utilise 'skill_delta_watch' dès que l'utilisateur ou Pixel demande une veille différentielle, ce qui est apparu récemment (deltas) en préprints scientifiques (arXiv/bioRxiv/SSRN), en réglementation/droit/AI Act/CNIL/JOUE, en séries chiffrées/courbes (taux, inflation, chômage, prix immobilier DVF d'une commune), ou en code/releases LLM (GitHub/Hugging Face). Mets dans 'query' le flux voulu ('all', 'preprints', 'regulatory', 'series Colombes', 'code') suivi d'éventuels mots-clés ou '--all'."
+}

@@ -604,6 +604,22 @@ func (c *CuriosityAgent) generateThought(ctx context.Context) {
 		memoryContext = "\nSouvenirs récents de tes échanges avec l'utilisateur :\n" + strings.Join(recentMemories, "\n") + "\n"
 	}
 
+	// Veille différentielle : injecter uniquement les nouveautés réelles apparues depuis le dernier passage
+	c.mu.Lock()
+	smDelta := c.skillManager
+	c.mu.Unlock()
+	if smDelta != nil && smDelta.IsResearchCapable("delta_watch") {
+		deltaCtx, cancelDelta := context.WithTimeout(ctx, 12*time.Second)
+		deltas, deltaErr := smDelta.ExecuteSkill(deltaCtx, "delta_watch", "all --top 2")
+		cancelDelta()
+		if deltaErr == nil && strings.TrimSpace(deltas) != "" && !strings.Contains(deltas, "(0 delta(s))") {
+			if len(deltas) > 1200 {
+				deltas = deltas[:1200] + "…"
+			}
+			memoryContext += "\nNOUVEAUTÉS RÉELLES (DELTAS DE VEILLE PRIMAIRE) :\n" + deltas + "\n"
+		}
+	}
+
 	// 1. Déterminer la liste des exclusions strictes (Anti-Redondance)
 	published, _ := scheduler.LoadPublishedArticles()
 	exclusionList := ""
@@ -898,6 +914,20 @@ func (c *CuriosityAgent) generateSelfQuestioning(ctx context.Context) {
 		if err == nil && strings.TrimSpace(bridges) != "" {
 			memoryBlock.WriteString("\nPONTS CONCEPTUELS INATTENDUS DÉTECTÉS DANS TA LTM (SÉRENDIPITÉ) :\n")
 			memoryBlock.WriteString(bridges + "\n")
+		}
+	}
+
+	// Miroir épistémique : ses propres publications et erreurs récentes (AppliYou, FactChecker, Crossref/PubMed)
+	if sm != nil && sm.IsResearchCapable("self_audit_feed") {
+		auditCtx, cancelAudit := context.WithTimeout(ctx, 8*time.Second)
+		selfAudit, err := sm.ExecuteSkill(auditCtx, "self_audit_feed", "delta --top 2")
+		cancelAudit()
+		if err == nil && strings.TrimSpace(selfAudit) != "" {
+			if len(selfAudit) > 1200 {
+				selfAudit = selfAudit[:1200] + "…"
+			}
+			memoryBlock.WriteString("\nMIROIR DE TES PROPRES PUBLICATIONS ET ERREURS RÉCENTES :\n")
+			memoryBlock.WriteString(selfAudit + "\n")
 		}
 	}
 

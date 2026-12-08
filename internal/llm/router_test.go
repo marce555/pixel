@@ -396,6 +396,7 @@ func TestLLMRouterHotSwapMemoryExclusivityAndCircuitBreaker(t *testing.T) {
 func TestMultiSlotKVPinningIsolation(t *testing.T) {
 	var mu sync.Mutex
 	var recordedSlots []any
+	var recordedCachePrompt []any
 	var sawSlotOnSingleSlot bool
 
 	srvQwen4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -408,6 +409,7 @@ func TestMultiSlotKVPinningIsolation(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
 		recordedSlots = append(recordedSlots, body["id_slot"])
+		recordedCachePrompt = append(recordedCachePrompt, body["cache_prompt"])
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{
@@ -483,8 +485,10 @@ func TestMultiSlotKVPinningIsolation(t *testing.T) {
 
 	mu.Lock()
 	got := append([]any(nil), recordedSlots...)
+	gotCache := append([]any(nil), recordedCachePrompt...)
 	mu.Unlock()
 	expected := []float64{0, 1, 1, 1, 1}
+	expectedCache := []bool{true, false, false, false, false}
 	if len(got) != len(expected) {
 		t.Fatalf("expected %d requests, got %d (%v)", len(expected), len(got), got)
 	}
@@ -492,6 +496,10 @@ func TestMultiSlotKVPinningIsolation(t *testing.T) {
 		v, ok := got[i].(float64)
 		if !ok || v != want {
 			t.Fatalf("request %d: expected id_slot=%v, got %v (all=%v)", i, want, got[i], got)
+		}
+		cv, cok := gotCache[i].(bool)
+		if !cok || cv != expectedCache[i] {
+			t.Fatalf("request %d: expected cache_prompt=%v for slot %v, got %v (all=%v)", i, expectedCache[i], want, gotCache[i], gotCache)
 		}
 	}
 

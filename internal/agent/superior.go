@@ -2397,19 +2397,21 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 	}
 
 	// Build system prompt and message slice ──────────────────────────────────────────────────
-	// Limiter l'historique pour éviter d'exploser le contexte matériel NPU (1024 tokens)
-	maxHistory := 4
-	if len(history) > maxHistory {
-		history = history[len(history)-maxHistory:]
+	// Conserver une fenêtre d'historique impaire (toujours alignée sur un tour utilisateur en tête
+	// après troncature) pour respecter l'alternance stricte user/assistant du template Jinja Qwen4.
+	maxHistory := 7
+	if a.isNativeReasoningModelActive() {
+		maxHistory = 9
 	}
+	history = trimConversationHistory(history, maxHistory)
 
 	// Écrêter les messages historiques trop longs (sauf le dernier message qui est la question actuelle de l'utilisateur)
 	for i := range history {
 		if i == len(history)-1 {
 			// Le dernier message est le message actuel de l'utilisateur, on ne le tronque pas (ou avec une limite bien plus grande, ex: 4000)
 			maxLen := 4000
-			if len(history[i].Content) > maxLen {
-				history[i].Content = history[i].Content[:maxLen] + "... [TRONQUÉ]"
+			if len([]rune(history[i].Content)) > maxLen {
+				history[i].Content = truncateRunes(history[i].Content, maxLen) + "... [TRONQUÉ]"
 			}
 			continue
 		}
@@ -2418,8 +2420,8 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 		if history[i].Role == llm.RoleAssistant {
 			maxLen = 1200 // Les rapports et réponses longues gardent plus de contexte
 		}
-		if len(history[i].Content) > maxLen {
-			history[i].Content = history[i].Content[:maxLen] + "... [TRONQUÉ]"
+		if len([]rune(history[i].Content)) > maxLen {
+			history[i].Content = truncateRunes(history[i].Content, maxLen) + "... [TRONQUÉ]"
 		}
 	}
 
@@ -2469,7 +2471,7 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 				"%s[INTERACTION HUMAINE & SALUTATION SOCIALE EN DIRECT] %s\n\n"+
 					"(IMPORTANT — COMPORTEMENT HUMAIN & CHALEUREUX : Ceci est une interaction sociale humaine, pas une tâche technique. Adresse-toi DIRECTEMENT à la personne concernée au style direct avec chaleur, spontanéité et bienveillance (ex: \"Bonjour Lisa ! C'est super que tu sois là avec nous, comment vas-tu ?\"). Ne fais JAMAIS de rapport robotique au passé comme \"J'ai dit bonjour à Lisa\", et ne promets JAMAIS de reformuler sans prononcer immédiatement les paroles chaleureuses !)",
 				lastTsStr, lastUserMsg)
-		} else if isShortContinuation(input) && len(formattedHistory) >= 2 && formattedHistory[len(formattedHistory)-2].Role == llm.RoleAssistant {
+		} else if (isShortContinuation(input) || isShortAcknowledgment(input)) && len(formattedHistory) >= 2 && formattedHistory[len(formattedHistory)-2].Role == llm.RoleAssistant {
 			prevAssistantMsg := formattedHistory[len(formattedHistory)-2].Content
 			teaser, reflection := extractReflectionContent(prevAssistantMsg)
 			if reflection != "" {
@@ -2480,10 +2482,20 @@ func (a *SuperiorAgent) prepareContext(ctx context.Context, input string, histor
 						"Partage maintenant cette réflexion de manière vivante, fluide et naturelle.\n\n"+
 						"(IMPORTANT : Parle en ton nom propre (\"Je\") sans attribuer tes propres idées à ton interlocuteur. Conclus simplement sur ton idée sans question d'ouverture ni relance finale.)",
 					lastTsStr, lastUserMsg, teaser, reflection)
+			} else if isShortAcknowledgment(input) && !hasPrevQuestion {
+				displayMsg := truncateRunes(prevAssistantMsg, 300)
+				if len([]rune(prevAssistantMsg)) > 300 {
+					displayMsg += "..."
+				}
+				formattedHistory[len(formattedHistory)-1].Content = fmt.Sprintf(
+					"%s[ACQUITTEMENT / CLÔTURE DE TOUR] L'utilisateur valide ou clôture l'échange en cours en disant '%s' en réponse directe à ton message précédent : '%s'. "+
+						"Réponds en UNE seule phrase très brève, naturelle et ancrée dans ce sujet précis (ex. confirmer sobrement que c'est noté ou que la surveillance/tâche suit son cours). "+
+						"INTERDICTION ABSOLUE d'ignorer le contexte ou d'utiliser une relance générique d'assistant (jamais de 'Je suis là. Qu'est-ce que tu veux savoir ?', 'En quoi puis-je t'aider ?', ni aucune question finale).",
+					lastTsStr, lastUserMsg, displayMsg)
 			} else {
-				displayMsg := prevAssistantMsg
-				if len(displayMsg) > 250 {
-					displayMsg = displayMsg[:250] + "..."
+				displayMsg := truncateRunes(prevAssistantMsg, 250)
+				if len([]rune(prevAssistantMsg)) > 250 {
+					displayMsg += "..."
 				}
 				formattedHistory[len(formattedHistory)-1].Content = fmt.Sprintf(
 					"%s[CONTINUATION DE CONVERSATION] L'utilisateur répond '%s' à ta remarque précédente : '%s'. "+
@@ -3562,9 +3574,117 @@ func (a *SuperiorAgent) GetRecentMemoriesWithDetails(topK int) []memory.MemoryDe
 	return a.ltm.GetRecentMemoriesWithDetails(topK)
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+// trimConversationHistory limits history to maxHistory messages while guaranteeing that,
+// whenever older turns are truncated, the remaining slice starts on a RoleUser message
+// (preserving strict system -> user -> assistant alternation for Qwen4's Jinja template).
+// Short non-truncated histories (such as a proactive assistant interpellation + user reply)
+// are preserved untouched.
+func trimConversationHistory(history []llm.Message, maxHistory int) []llm.Message {
+	if maxHistory <= 0 || len(history) <= maxHistory {
+		out := make([]llm.Message, len(history))
+		copy(out, history)
+		return out
+	}
+	// Copy slice before trimming so callers' underlying array is never mutated
+	trimmed := make([]llm.Message, maxHistory)
+	copy(trimmed, history[len(history)-maxHistory:])
+	for len(trimmed) > 1 && trimmed[0].Role != llm.RoleUser {
+		trimmed = trimmed[1:]
+	}
+	return trimmed
+}
+
+// isShortAcknowledgment detects brief polite acknowledgments / turn-closures
+// (e.g. "Parfait !", "Super", "Merci", "Très bien", "C'est noté", "OK")
+// that validate the assistant's previous message rather than asking a new question.
+func isShortAcknowledgment(input string) bool {
+	if isSocialOrThirdPartyInteraction(input) {
+		return false
+	}
+	clean := strings.ToLower(strings.TrimSpace(input))
+	replacer := strings.NewReplacer(
+		"*", "",
+		".", " ",
+		"!", " ",
+		"?", " ",
+		",", " ",
+		";", " ",
+		":", " ",
+		"'", " ",
+		"’", " ",
+		"-", " ",
+	)
+	clean = strings.Join(strings.Fields(replacer.Replace(clean)), " ")
+	if clean == "" || len([]rune(clean)) > 35 {
+		return false
+	}
+
+	// Allow optional leading/trailing "pixel"
+	cleanNoName := clean
+	if strings.HasPrefix(cleanNoName, "pixel ") {
+		cleanNoName = strings.TrimSpace(strings.TrimPrefix(cleanNoName, "pixel "))
+	} else if strings.HasSuffix(cleanNoName, " pixel") {
+		cleanNoName = strings.TrimSpace(strings.TrimSuffix(cleanNoName, " pixel"))
+	}
+
+	acks := map[string]bool{
+		"parfait":         true,
+		"super":           true,
+		"genial":          true,
+		"génial":          true,
+		"top":             true,
+		"nickel":          true,
+		"impeccable":      true,
+		"excellent":       true,
+		"formidable":      true,
+		"bravo":           true,
+		"merci":           true,
+		"merci beaucoup":  true,
+		"merci bien":      true,
+		"c est parfait":   true,
+		"c est super":     true,
+		"c est top":       true,
+		"c est note":      true,
+		"c est noté":      true,
+		"c est bon":       true,
+		"c est cool":      true,
+		"tres bien":       true,
+		"très bien":       true,
+		"bien recu":       true,
+		"bien reçu":       true,
+		"entendu":         true,
+		"compris":         true,
+		"ca marche":       true,
+		"ça marche":       true,
+		"d accord":        true,
+		"daccord":         true,
+		"ok":              true,
+		"okay":            true,
+		"dac":             true,
+		"cool":            true,
+		"note":            true,
+		"noté":            true,
+	}
+	return acks[clean] || acks[cleanNoName]
+}
+
 func isShortContinuation(input string) bool {
 	if isSocialOrThirdPartyInteraction(input) {
 		return false
+	}
+	if isShortAcknowledgment(input) {
+		return true
 	}
 
 	clean := strings.ToLower(strings.TrimSpace(input))

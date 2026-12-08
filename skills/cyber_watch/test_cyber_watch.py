@@ -139,6 +139,16 @@ class TestCyberWatch(unittest.TestCase):
             self.assertIn("CVE-2026-99001", out)
             self.assertNotIn("CVE-2026-99003", out)
 
+    def test_local_timestamp_formatting(self):
+        formatted = cw._format_local_ts("2026-12-08T16:01:41Z")
+        self.assertRegex(formatted, r"^2026-12-08 \d{2}:01 \S+$")
+        with mock.patch.object(cw, "http_get_text", side_effect=self.fake_get):
+            p1 = json.loads(cw.run_cyber_watch("delta --json"))
+            self.assertTrue(p1.get("scanned_at_local"))
+            md_delta = cw.run_cyber_watch("delta")
+            self.assertIn("Nouveautés depuis", md_delta)
+            self.assertNotIn("UTC (", md_delta)
+
 
 if __name__ == "__main__":
     unittest.main()

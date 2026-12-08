@@ -445,6 +445,21 @@ def parse_args(raw_query):
     return opts
 
 
+def _format_local_ts(iso_ts: str) -> str:
+    """Convert an ISO-8601 UTC timestamp to human-readable local time (e.g. '2026-12-08 17:01 CET')."""
+    if not iso_ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        tz_name = local_dt.tzname() or "local"
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M')} {tz_name}"
+    except Exception:
+        return iso_ts[:16].replace("T", " ") + " UTC"
+
+
 def run_cyber_watch(raw_query):
     opts = parse_args(raw_query)
     state_path = resolve_state_path()
@@ -499,7 +514,9 @@ def run_cyber_watch(raw_query):
             "mode": opts["mode"],
             "endpoint_status": endpoint_status,
             "previous_scan_at": prev_scan or None,
+            "previous_scan_local": _format_local_ts(prev_scan) if prev_scan else None,
             "scanned_at": now_ts,
+            "scanned_at_local": _format_local_ts(now_ts),
             "is_baseline": is_baseline,
             "total_fetched": len(all_vulns),
             "new_count": len(new_vulns),
@@ -521,7 +538,8 @@ def run_cyber_watch(raw_query):
     if opts["mode"] == "search":
         lines.append(f"### Veille Cybersécurité — Recherche « {opts['search_term']} » ({len(selected)} résultat(s))")
     elif opts["mode"] == "delta" and not is_baseline:
-        lines.append(f"### Veille Cybersécurité — Nouveautés depuis {prev_scan[:16].replace('T', ' ')} UTC ({len(new_vulns)} nouvelle(s) faille(s))")
+        prev_label = _format_local_ts(prev_scan) if prev_scan else "dernier relevé"
+        lines.append(f"### Veille Cybersécurité — Nouveautés depuis {prev_label} ({len(new_vulns)} nouvelle(s) faille(s))")
     elif opts["mode"] == "delta" and is_baseline:
         lines.append(f"### Veille Cybersécurité — Baseline initialisée ({len(all_vulns)} failles indexées)")
     else:

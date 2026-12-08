@@ -1443,3 +1443,81 @@ func TestBuildSystemPromptPrefixCacheOrderingAndCompaction(t *testing.T) {
 		t.Fatalf("long dynamic goal description should be truncated cleanly with ellipsis")
 	}
 }
+
+func TestShortAcknowledgmentAndHistoryTrimming(t *testing.T) {
+	for _, ack := range []string{"Parfait !", "parfait", "Super !", "Merci beaucoup", "Très bien.", "C'est noté", "OK Pixel"} {
+		if !isShortAcknowledgment(ack) {
+			t.Errorf("isShortAcknowledgment(%q) = false, want true", ack)
+		}
+		if !isShortContinuation(ack) {
+			t.Errorf("isShortContinuation(%q) = false, want true", ack)
+		}
+	}
+	for _, nonAck := range []string{"Quelles sont les dernières failles critiques ?", "Maintien la veille", "Dis bonjour à Lisa", "Parfait, maintenant cherche OpenSSH"} {
+		if isShortAcknowledgment(nonAck) {
+			t.Errorf("isShortAcknowledgment(%q) = true, want false", nonAck)
+		}
+	}
+
+	// Verify trimConversationHistory never starts with an orphaned assistant message after truncation
+	longHist := []llm.Message{
+		{Role: llm.RoleUser, Content: "u1"},
+		{Role: llm.RoleAssistant, Content: "a1"},
+		{Role: llm.RoleUser, Content: "u2"},
+		{Role: llm.RoleAssistant, Content: "a2"},
+		{Role: llm.RoleUser, Content: "u3"},
+	}
+	// Even limit (4) on 5 messages must drop orphaned a1 and start on u2
+	trimmedEven := trimConversationHistory(longHist, 4)
+	if len(trimmedEven) != 3 || trimmedEven[0].Role != llm.RoleUser || trimmedEven[0].Content != "u2" {
+		t.Fatalf("trimConversationHistory(5, 4) = %+v, want [u2 a2 u3]", trimmedEven)
+	}
+	// Odd limit (9) on 5 messages keeps all 5 messages intact
+	trimmedOdd := trimConversationHistory(longHist, 9)
+	if len(trimmedOdd) != 5 || trimmedOdd[0].Content != "u1" {
+		t.Fatalf("trimConversationHistory(5, 9) = %+v, want all 5 messages", trimmedOdd)
+	}
+	// Short non-truncated proactive history [Assistant, User] is preserved untouched
+	proactive := []llm.Message{
+		{Role: llm.RoleAssistant, Content: "Salut Marcelo, j'ai remarqué quelque chose."},
+		{Role: llm.RoleUser, Content: "Parfait !"},
+	}
+	trimmedProactive := trimConversationHistory(proactive, 9)
+	if len(trimmedProactive) != 2 || trimmedProactive[0].Role != llm.RoleAssistant {
+		t.Fatalf("expected non-truncated proactive history to be preserved, got %+v", trimmedProactive)
+	}
+
+	// Verify prepareContext frames "Parfait !" after a non-question assistant reply as [ACQUITTEMENT / CLÔTURE DE TOUR]
+	tmp := t.TempDir()
+	cm := memory.NewCoreMemory(filepath.Join(tmp, "core.json"))
+	cm.SetActiveLLMProfile(llm.ProfileIDQwen4, "http://127.0.0.1:52627/v1", "Qwen4-35B-A3B")
+	ag := &SuperiorAgent{
+		coreMemory:  cm,
+		unconscious: memory.NewUnconsciousManager(),
+		ltm:         &memory.LTM{Entries: make([]memory.MemoryEntry, 0), Index: memory.NewMemoryIndex()},
+	}
+	msgs, err := ag.prepareContext(context.Background(), "Parfait !", []llm.Message{
+		{Role: llm.RoleUser, Content: "Quelles sont les dernières failles critiques ?"},
+		{Role: llm.RoleAssistant, Content: "Deux failles critiques dominent le moment : CVE-2026-145693 et CVE-2026-80325."},
+		{Role: llm.RoleUser, Content: "Maintien la veille"},
+		{Role: llm.RoleAssistant, Content: "Marcelo, je maintiens la veille cybersécurité en arrière-plan. Je continue à surveiller les deltas."},
+		{Role: llm.RoleUser, Content: "Parfait !"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("prepareContext error: %v", err)
+	}
+	// system + 5 history msgs = 6 messages, first non-system must be RoleUser
+	if len(msgs) != 6 {
+		t.Fatalf("expected 6 messages (system + 5 turns preserved under Qwen4 maxHistory=9), got %d", len(msgs))
+	}
+	if msgs[1].Role != llm.RoleUser {
+		t.Fatalf("first non-system message must be RoleUser, got %s", msgs[1].Role)
+	}
+	lastContent := msgs[len(msgs)-1].Content
+	if !strings.Contains(lastContent, "[ACQUITTEMENT / CLÔTURE DE TOUR]") {
+		t.Fatalf("expected acknowledgment framing for 'Parfait !', got: %s", lastContent)
+	}
+	if strings.Contains(lastContent, "[CIBLE D'ATTENTION PRINCIPALE") {
+		t.Fatalf("acknowledgment must NOT fall into generic [CIBLE D'ATTENTION PRINCIPALE], got: %s", lastContent)
+	}
+}

@@ -199,3 +199,68 @@ func TestLTMFlagsUnverifiedSelfOutputInRecall(t *testing.T) {
 		t.Fatalf("expected recalled self-output to carry unverified_self_output marker, got: %s", recalled[0])
 	}
 }
+
+type fastPathToolsProbeProvider struct {
+	toolChoiceSeen any
+	toolsCount     int
+	systemPrompt   string
+	streamCalled   bool
+}
+
+func (p *fastPathToolsProbeProvider) Generate(ctx context.Context, messages []llm.Message) (string, error) {
+	return "unused", nil
+}
+func (p *fastPathToolsProbeProvider) GenerateStream(ctx context.Context, messages []llm.Message) (<-chan string, <-chan error) {
+	p.streamCalled = true
+	out := make(chan string, 1)
+	errs := make(chan error, 1)
+	out <- "streamed"
+	close(out)
+	close(errs)
+	return out, errs
+}
+func (p *fastPathToolsProbeProvider) CreateEmbedding(ctx context.Context, text string) ([]float32, error) {
+	return []float32{0.1}, nil
+}
+func (p *fastPathToolsProbeProvider) GenerateWithTools(ctx context.Context, messages []llm.Message, tools []llm.Tool, toolChoice any, maxTokens int) (llm.GenerationResult, error) {
+	p.toolChoiceSeen = toolChoice
+	p.toolsCount = len(tools)
+	if len(messages) > 0 {
+		p.systemPrompt = messages[0].Content
+	}
+	return llm.GenerationResult{
+		FinishReason: "stop",
+		Content:      "C'est noté, la veille cybersécurité continue en arrière-plan.",
+	}, nil
+}
+
+func TestFastPathPreservesToolsPrefixWithToolChoiceNone(t *testing.T) {
+	prov := &fastPathToolsProbeProvider{}
+	sup := &SuperiorAgent{
+		llmProvider:  prov,
+		deltaTracker: deltatracker.NewTracker(t.TempDir()),
+		errorLedger:  memory.NewErrorLedger(filepath.Join(t.TempDir(), "ledger.json")),
+	}
+	out := make(chan string, 4)
+	errs := make(chan error, 2)
+	msgs := []llm.Message{
+		{Role: llm.RoleSystem, Content: "Tu es Pixel."},
+		{Role: llm.RoleUser, Content: "Parfait !"},
+	}
+	sup.runInteractiveChatWithTools(context.Background(), "Parfait !", llm.ProfileRealtime, msgs, out, errs, func() {})
+	close(out)
+	close(errs)
+
+	if prov.streamCalled {
+		t.Fatalf("expected fast-path turn to preserve KV-cache prefix via GenerateWithTools(tool_choice=none), not GenerateStream")
+	}
+	if prov.toolChoiceSeen != "none" {
+		t.Fatalf("expected tool_choice=\"none\" on fast-path acknowledgment, got %v", prov.toolChoiceSeen)
+	}
+	if prov.toolsCount == 0 {
+		t.Fatalf("expected full tools schema to remain attached on fast-path turn for KV-cache prefix reuse")
+	}
+	if !strings.Contains(prov.systemPrompt, "OUTILS SYNCHRONES DISPONIBLES") {
+		t.Fatalf("expected synchronousToolsSystemRule to remain appended on fast-path turn")
+	}
+}

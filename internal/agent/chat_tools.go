@@ -432,8 +432,8 @@ func (a *SuperiorAgent) executeChatToolCall(ctx context.Context, tc llm.ToolCall
 }
 
 const synchronousToolsSystemRule = "\n\n--- OUTILS SYNCHRONES DISPONIBLES (FUNCTION CALLING) ---\n" +
-	"Tu disposes d'outils réels exécutables immédiatement dans ce tour via tool_calls (academic_radar, web_search, delta_tracker, error_ledger, ltm_bridge_finder, self_audit_feed).\n" +
-	"RÈGLE STRICTE : Ne dis JAMAIS « je lance academic_radar » ou « je vais effectuer la recherche » sans déclencher réellement un tool_call. Si une donnée primaire, une vérification web, un delta arXiv ou ton registre d'erreurs est nécessaire, appelle l'outil maintenant puis restitue les données réelles reçues.\n" +
+	"Tu disposes d'outils réels exécutables immédiatement dans ce tour via tool_calls (academic_radar, web_search, delta_tracker, error_ledger, ltm_bridge_finder, self_audit_feed, cyber_watch).\n" +
+	"RÈGLE STRICTE : Ne dis JAMAIS « je lance academic_radar » ou « je vais effectuer la recherche » sans déclencher réellement un tool_call. Si une donnée primaire, une vérification web, un delta arXiv, une veille cybersécurité ou ton registre d'erreurs est nécessaire, appelle l'outil maintenant puis restitue les données réelles reçues.\n" +
 	"Si un outil renvoie endpoint_status=\"timeout\" ou \"error\", indique explicitement l'indisponibilité de la source sans jamais la confondre avec une absence de résultats."
 
 // runInteractiveChatWithTools executes a synchronous function-calling loop when the active LLM provider
@@ -452,19 +452,39 @@ func (a *SuperiorAgent) runInteractiveChatWithTools(
 
 	tp, supportsTools := a.llmProvider.(llm.ToolsProvider)
 	tools := a.BuildInteractiveChatTools()
-	if !supportsTools || len(tools) == 0 || isConversationalFastPath(strings.ToLower(strings.TrimSpace(input))) {
+	if !supportsTools || len(tools) == 0 {
 		stream, streamErrs := a.llmProvider.GenerateStream(chatCtx, messages)
 		streamWithFirstVisible(ctx, stream, streamErrs, out, errs, signalReady)
 		return
 	}
 
 	// Copy messages and append the strict anti-declarative-intent instruction to the system prompt
+	// consistently across all chat turns (including fast-path acknowledgments) so llama-server Slot 0
+	// keeps the exact same system + tools prefix in KV-cache.
 	workMsgs := make([]llm.Message, len(messages))
 	copy(workMsgs, messages)
 	if len(workMsgs) > 0 && workMsgs[0].Role == llm.RoleSystem {
 		workMsgs[0].Content += synchronousToolsSystemRule
 	} else {
 		workMsgs = append([]llm.Message{{Role: llm.RoleSystem, Content: strings.TrimSpace(synchronousToolsSystemRule)}}, workMsgs...)
+	}
+
+	// Fast-path conversational turns & short acknowledgments (e.g. "Parfait !", "Merci", "Bonjour"):
+	// keep the same tools schema in the request for KV-cache prefix reuse, but set tool_choice="none"
+	// so no tool call is triggered. Falls back cleanly to GenerateStream if unsupported.
+	if isConversationalFastPath(strings.ToLower(strings.TrimSpace(input))) || isShortAcknowledgment(input) {
+		res, err := tp.GenerateWithTools(chatCtx, workMsgs, tools, "none", 1024)
+		if err == nil && strings.TrimSpace(res.Content) != "" {
+			signalReady()
+			out <- strings.TrimSpace(res.Content)
+			return
+		}
+		if err != nil {
+			fmt.Printf("[ChatTools] Repli GenerateStream sur fast-path (tool_choice=none : %v)\n", err)
+		}
+		stream, streamErrs := a.llmProvider.GenerateStream(chatCtx, messages)
+		streamWithFirstVisible(ctx, stream, streamErrs, out, errs, signalReady)
+		return
 	}
 
 	for round := 1; round <= maxChatToolRounds; round++ {

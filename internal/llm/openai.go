@@ -263,18 +263,27 @@ func (p *OpenAICompatibleProvider) applyReasoningPolicy(ctx context.Context, req
 	// Enable llama-server prompt KV-cache reuse (prefix cache hit) on local endpoints only.
 	if isLocalLLMBaseURL(p.BaseURL) {
 		cachePrompt := true
-		req.CachePrompt = &cachePrompt
 		// Pin llama-server KV-cache slot on multi-slot local backends (e.g. Qwen4 -np 2)
 		// so interactive chat (slot 0) is never evicted by background agents (slot 1).
+		// Also disable prompt-cache snapshotting on SlotBackground (slot 1) so one-shot
+		// background prompts (SleepManager, Profiling, Router, Vision) never fill the shared
+		// prompt-cache RAM pool and evict SlotChat's warm prefix cache.
 		if p.SupportsMultiSlot {
 			if slotID, ok := SlotIDFromContext(ctx); ok {
 				s := slotID
 				req.IDSlot = &s
+				if s == SlotBackground {
+					cachePrompt = false
+				}
 			} else if p.DefaultSlotID != nil && *p.DefaultSlotID >= 0 {
 				s := *p.DefaultSlotID
 				req.IDSlot = &s
+				if s == SlotBackground {
+					cachePrompt = false
+				}
 			}
 		}
+		req.CachePrompt = &cachePrompt
 	}
 
 	if !p.SupportsReasoningEffort {

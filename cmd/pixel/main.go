@@ -285,6 +285,10 @@ func main() {
 	serverMonitorAgent := agent.NewServerMonitorAgent(npuProvider, coreMem, stm, ltm, thoughtStream, eventHub, skillManager)
 	serverMonitorAgent.Start(ctx)
 
+	// 7c-bis. Init CyberWatchAgent (0% GPU/NPU, pur I/O réseau non-bloquant) pour alertes CVE / CERT-FR / CISA KEV en temps réel
+	cyberWatchAgent := agent.NewCyberWatchAgent(stm, thoughtStream, eventHub, skillManager, timeAgent)
+	cyberWatchAgent.Start(ctx)
+
 	// 7d. DJ Studio Focus Mode: immediately abort heavy background LLM / scheduler jobs when DJ Studio is active
 	resourceagent.RegisterOnDJStudioEnter(func() {
 		sleepManager.CancelBackgroundTasks()

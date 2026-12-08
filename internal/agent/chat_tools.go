@@ -164,6 +164,24 @@ func (a *SuperiorAgent) BuildInteractiveChatTools() []llm.Tool {
 		})
 	}
 
+	if a.skillManager != nil && a.skillManager.IsResearchCapable("cyber_watch") {
+		tools = append(tools, llm.Tool{
+			Type: "function",
+			Function: llm.ToolFunction{
+				Name:        "cyber_watch",
+				Description: "Veille cybersécurité en direct sur les sources officielles (CISA KEV, CERT-FR ANSSI, GitHub Advisories critiques, NIST NVD) pour obtenir les dernières failles critiques, CVEs ou vérifier un logiciel/système.",
+				Parameters: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"mode": {"type": "string", "enum": ["summary", "delta", "critical", "search"], "description": "summary (dernières failles importantes), delta (nouveautés), critical (uniquement critiques/KEV), ou search"},
+						"query": {"type": "string", "description": "Produit, OS ou numéro CVE à rechercher (pour mode=search)"},
+						"top": {"type": "integer", "description": "Nombre de failles à retourner (défaut 6, max 15)"}
+					}
+				}`),
+			},
+		})
+	}
+
 	return tools
 }
 
@@ -373,6 +391,38 @@ func (a *SuperiorAgent) executeChatToolCall(ctx context.Context, tc llm.ToolCall
 		res, err := a.skillManager.ExecuteSkill(execCtx, "self_audit_feed", mode)
 		if err != nil {
 			return fmt.Sprintf(`{"error": %q}`, err.Error())
+		}
+		return truncateToolOutput(res)
+
+	case "cyber_watch":
+		var args struct {
+			Mode  string `json:"mode"`
+			Query string `json:"query"`
+			Top   int    `json:"top"`
+		}
+		_ = json.Unmarshal([]byte(rawArgs), &args)
+		if a.skillManager == nil {
+			return `{"error": "SkillManager non initialisé"}`
+		}
+		mode := strings.ToLower(strings.TrimSpace(args.Mode))
+		var q string
+		if mode == "search" && strings.TrimSpace(args.Query) != "" {
+			q = "search " + strings.TrimSpace(args.Query)
+		} else if mode == "delta" || mode == "critical" || mode == "summary" {
+			q = mode
+		} else if strings.TrimSpace(args.Query) != "" {
+			q = "search " + strings.TrimSpace(args.Query)
+		} else {
+			q = "summary"
+		}
+		if args.Top > 0 && args.Top <= 15 {
+			q = fmt.Sprintf("%s --top %d", q, args.Top)
+		} else {
+			q += " --top 6"
+		}
+		res, err := a.skillManager.ExecuteSkill(execCtx, "cyber_watch", q)
+		if err != nil {
+			return fmt.Sprintf(`{"endpoint_status": "error", "error": %q}`, err.Error())
 		}
 		return truncateToolOutput(res)
 

@@ -1,0 +1,7 @@
+{
+  "name": "cyber_watch",
+  "category": "research",
+  "research_capable": true,
+  "description": "Veille cybersécurité différentielle en temps réel sur des sources officielles primaires (CISA KEV failles activement exploitées, CERT-FR Alertes & Avis ANSSI, GitHub Security Advisories critiques, NIST NVD Critical). Remonte uniquement les nouvelles vulnérabilités importantes avec CVE, CVSS, produit, action recommandée et lien officiel.",
+  "router_instructions": "Utilise 'skill_cyber_watch' dès que l'utilisateur demande les dernières failles de sécurité, vulnérabilités critiques, CVE récentes, alertes CERT-FR / ANSSI ou CISA KEV, ou veut vérifier si un logiciel/système est touché par une faille. Mets 'summary' pour les dernières failles importantes, 'delta' pour les nouveautés, 'critical' pour les alertes critiques uniquement, ou 'search <produit_ou_CVE>' dans 'query'."
+}

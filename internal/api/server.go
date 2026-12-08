@@ -238,6 +238,9 @@ func NewServer(superior *agent.SuperiorAgent, coreMem *memory.CoreMemory, stm *m
 	if stm != nil {
 		stm.RemoveGeminiExchanges()
 	}
+	if superior != nil && eventHub != nil {
+		superior.SetDeviceBroadcaster(eventHub)
+	}
 
 	return &Server{
 		superior:         superior,
@@ -308,6 +311,11 @@ func (s *Server) Start(port string) error {
 	mux.HandleFunc("/api/voice_bridge_settings", s.handleVoiceBridgeSettings)
 	mux.HandleFunc("/api/sounds/bridge", s.handleBridgeSound)
 	mux.HandleFunc("/api/voice/speaker/profile", s.handleVoiceSpeakerProfile)
+
+	// Smartphone Companion Actions (SMS & WhatsApp entrants, retours d'exécution Maps/SMS/WhatsApp)
+	mux.HandleFunc("/api/phone/sms/incoming", s.handlePhoneIncomingSMS)
+	mux.HandleFunc("/api/phone/whatsapp/incoming", s.handlePhoneIncomingWhatsApp)
+	mux.HandleFunc("/api/phone/action/result", s.handlePhoneActionResult)
 	mux.HandleFunc("/api/voice/speaker/enroll", s.handleVoiceSpeakerEnroll)
 
 	// Media Control Routes (Audio Ducking, Streaming)
@@ -2124,4 +2132,162 @@ func (s *Server) handleAdminLLMTest(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
+}
+
+// handlePhoneIncomingSMS receives an incoming SMS forwarded by the Android companion app,
+// records it in Pixel's phone state & Android STM, and returns a concise spoken announcement.
+func (s *Server) handlePhoneIncomingSMS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SenderName  string `json:"sender_name"`
+		PhoneNumber string `json:"phone_number"`
+		Body        string `json:"body"`
+		Timestamp   int64  `json:"timestamp"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		http.Error(w, "Empty SMS body", http.StatusBadRequest)
+		return
+	}
+
+	ts := time.Now()
+	if req.Timestamp > 0 {
+		if req.Timestamp > 1e12 {
+			ts = time.UnixMilli(req.Timestamp)
+		} else {
+			ts = time.Unix(req.Timestamp, 0)
+		}
+	}
+
+	announcement := ""
+	if s.superior != nil {
+		announcement = s.superior.RecordIncomingSMS(req.SenderName, req.PhoneNumber, req.Body, ts)
+	} else {
+		sender := strings.TrimSpace(req.SenderName)
+		if sender == "" {
+			sender = strings.TrimSpace(req.PhoneNumber)
+		}
+		announcement = fmt.Sprintf("Nouveau SMS de %s : %s. Tu veux que je réponde ?", sender, strings.TrimSpace(req.Body))
+	}
+
+	// Injecter le contexte dans la STM Android pour que la suite de la conversation connaisse le SMS
+	if devSTM := s.stmForDevice("android"); devSTM != nil {
+		devSTM.AddMessage(llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   "📩 " + announcement,
+			Timestamp: time.Now(),
+		})
+	}
+
+	fmt.Printf("[Phone] SMS entrant reçu de %q (%s) : %q\n", req.SenderName, req.PhoneNumber, req.Body)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":           true,
+		"announcement": announcement,
+	})
+}
+
+// handlePhoneIncomingWhatsApp receives an incoming WhatsApp notification forwarded by Android,
+// records it in Pixel's phone state & Android STM, and returns a concise spoken announcement.
+func (s *Server) handlePhoneIncomingWhatsApp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SenderName      string `json:"sender_name"`
+		GroupName       string `json:"group_name"`
+		Body            string `json:"body"`
+		NotificationKey string `json:"notification_key"`
+		PackageName     string `json:"package_name"`
+		Timestamp       int64  `json:"timestamp"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		http.Error(w, "Empty WhatsApp message body", http.StatusBadRequest)
+		return
+	}
+
+	ts := time.Now()
+	if req.Timestamp > 0 {
+		if req.Timestamp > 1e12 {
+			ts = time.UnixMilli(req.Timestamp)
+		} else {
+			ts = time.Unix(req.Timestamp, 0)
+		}
+	}
+
+	announcement := ""
+	if s.superior != nil {
+		announcement = s.superior.RecordIncomingWhatsApp(req.SenderName, req.GroupName, req.Body, req.NotificationKey, req.PackageName, ts)
+	} else {
+		sender := strings.TrimSpace(req.SenderName)
+		if sender == "" {
+			sender = "un contact"
+		}
+		announcement = fmt.Sprintf("Nouveau message WhatsApp de %s : %s. Tu veux que je réponde ?", sender, strings.TrimSpace(req.Body))
+	}
+
+	if devSTM := s.stmForDevice("android"); devSTM != nil {
+		devSTM.AddMessage(llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   "💬 " + announcement,
+			Timestamp: time.Now(),
+		})
+	}
+
+	fmt.Printf("[Phone] Message WhatsApp entrant de %q (groupe=%q) : %q\n", req.SenderName, req.GroupName, req.Body)
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":           true,
+		"announcement": announcement,
+	})
+}
+
+// handlePhoneActionResult receives execution feedback (success/error) from Android after a PHONE_ACTION.
+func (s *Server) handlePhoneActionResult(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Action  string `json:"action"`
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	fmt.Printf("[Phone] Résultat action %q (id=%s, ok=%v) : %s\n", req.Action, req.ID, req.Success, req.Message)
+
+	if devSTM := s.stmForDevice("android"); devSTM != nil && strings.TrimSpace(req.Message) != "" {
+		prefix := "📱 "
+		if !req.Success {
+			prefix = "⚠️ "
+		}
+		devSTM.AddMessage(llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   prefix + strings.TrimSpace(req.Message),
+			Timestamp: time.Now(),
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok": true,
+	})
 }

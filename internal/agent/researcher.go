@@ -10,16 +10,18 @@ import (
 	"github.com/marce555/pixel/internal/llm"
 	"github.com/marce555/pixel/internal/memory"
 	"github.com/marce555/pixel/internal/scheduler"
+	"github.com/marce555/pixel/internal/skills"
 )
 
 type ResearchAction struct {
-	Type   string `json:"type"`   // "search", "scrape", "finish"
-	Target string `json:"target"` // query for search, url for scrape, synthesis text for finish
+	Type   string `json:"type"`   // "search", "news", "scrape", "browse", "consult_gemini", "skill_<name>", "finish"
+	Target string `json:"target"` // query for search/skill, url for scrape, synthesis text for finish
 }
 
 type WebResearcherAgent struct {
-	llmProvider llm.Provider
-	webAgent    *WebAgent
+	llmProvider  llm.Provider
+	webAgent     *WebAgent
+	skillManager *skills.SkillManager
 }
 
 func NewWebResearcherAgent(provider llm.Provider, webAgent *WebAgent) *WebResearcherAgent {
@@ -29,17 +31,27 @@ func NewWebResearcherAgent(provider llm.Provider, webAgent *WebAgent) *WebResear
 	}
 }
 
+// SetSkillManager attaches the SkillManager so WebResearcherAgent can invoke research-capable skills.
+func (r *WebResearcherAgent) SetSkillManager(sm *skills.SkillManager) {
+	r.skillManager = sm
+}
+
 func (r *WebResearcherAgent) RunResearch(ctx context.Context, query string) string {
+	researchSkillsExt := ""
+	if r.skillManager != nil {
+		researchSkillsExt = r.skillManager.GetResearchSkillsPromptExtension()
+	}
+
 	systemPrompt := fmt.Sprintf(`Tu es le Pilote de l'Agent de Recherche Web. 
 Ta mission est de chercher l'information pour répondre à la requête de l'utilisateur.
 Information temporelle : La date actuelle est le %s.
 
 RÈGLES D'OR : 
 - Ne te contente pas des simples résumés de recherche.
-- Tu DOIS visiter les pages web complexes ("scrape" ou "browse") à partir des liens trouvés.
+- Tu DOIS visiter les pages web complexes ("scrape" ou "browse") à partir des liens trouvés, ou exploiter tes skills de recherche spécialisés si disponibles.
 - Il te faut au minimum 2 ou 3 sources différentes avant de terminer la tâche.
 - Les informations que tu explores sont AUTOMATIQUEMENT lues, extraites et sauvegardées dans un bloc-notes de fond. Tu n'as pas besoin de retenir les textes.
-- Ton rôle est UNIQUEMENT de choisir la prochaine destination (prochain lien ou nouvelle recherche).
+- Ton rôle est UNIQUEMENT de choisir la prochaine destination (prochain lien, skill de recherche ou nouvelle recherche).
 
 Actions possibles :
 1. "search" : chercher sur Google. Fournis les mots-clés dans "target".
@@ -47,14 +59,14 @@ Actions possibles :
 3. "scrape" : lire une URL classique. Fournis l'URL dans "target".
 4. "browse" : lire une URL dynamique (JavaScript). Fournis l'URL dans "target".
 5. "consult_gemini" : consulter l'IA cloud Gemini pour approfondir un sujet, obtenir une analyse philosophique ou scientifique poussée, ou vérifier/clarifier une information complexe. Fournis la question ou le sujet précis à approfondir dans "target". (IMPORTANT : Reste vigilant face aux affirmations de Gemini, croise et vérifie ses théories si nécessaire).
-6. "finish" : QUAND tu as visité assez de pages et accumulé au moins 2 sources dans le bloc-notes. Laisse "target" vide.
+6. "finish" : QUAND tu as visité assez de pages et accumulé au moins 2 sources dans le bloc-notes. Laisse "target" vide.%s
 
 Réponds UNIQUEMENT en JSON :
 {
 	"type": "action_type",
 	"target": "your_target_here"
 }
-`, time.Now().Format("02/01/2006 à 15:04"))
+`, time.Now().Format("02/01/2006 à 15:04"), researchSkillsExt)
 
 	messages := []llm.Message{
 		{Role: llm.RoleSystem, Content: systemPrompt},
@@ -161,6 +173,21 @@ Réponds UNIQUEMENT en JSON :
 					observation = fmt.Sprintf("Erreur lors de la consultation de Gemini : %v", err)
 				} else {
 					observation = fmt.Sprintf("[RÉPONSE DE GEMINI] :\n%s\n\n(Note pour Pixel : Reste critique, vigilant et vérifie ce qui est affirmé s'il s'agit de théories complexes ou de faits non vérifiés.)", geminiRes)
+				}
+			}
+		} else if strings.HasPrefix(action.Type, "skill_") {
+			skillName := strings.TrimPrefix(action.Type, "skill_")
+			if r.skillManager == nil {
+				observation = "Erreur : le gestionnaire de skills n'est pas connecté à l'agent de recherche."
+			} else if !r.skillManager.IsResearchCapable(skillName) {
+				observation = fmt.Sprintf("Erreur : le skill '%s' n'est pas autorisé pour l'agent de recherche.", skillName)
+			} else {
+				fmt.Printf("[Researcher] Exécution du skill de recherche '%s' : %s\n", skillName, action.Target)
+				skillRes, err := r.skillManager.ExecuteSkill(ctx, skillName, action.Target)
+				if err != nil {
+					observation = fmt.Sprintf("Erreur skill '%s' : %v", skillName, err)
+				} else {
+					observation = fmt.Sprintf("[RÉSULTAT SKILL %s] :\n%s", skillName, skillRes)
 				}
 			}
 		} else {

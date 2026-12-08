@@ -21,6 +21,8 @@ type SkillManifest struct {
 	Name               string `json:"name"`
 	Description        string `json:"description"`
 	RouterInstructions string `json:"router_instructions"`
+	Category           string `json:"category,omitempty"`
+	ResearchCapable    bool   `json:"research_capable,omitempty"`
 }
 
 // SkillManager manages dynamic python/bash scripts that Pixel can use and create.
@@ -136,6 +138,66 @@ func (sm *SkillManager) GetSkillsDescriptionForSystemPrompt() string {
 	return sb.String()
 }
 
+// isResearchSkill returns true if a skill is explicitly authorized for WebResearcherAgent.
+func isResearchSkill(m SkillManifest) bool {
+	return m.ResearchCapable || strings.EqualFold(strings.TrimSpace(m.Category), "research")
+}
+
+// ListResearchSkills returns a sorted slice of skills authorized for autonomous research.
+func (sm *SkillManager) ListResearchSkills() []SkillManifest {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	names := make([]string, 0, len(sm.skills))
+	for name, skill := range sm.skills {
+		if isResearchSkill(skill) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	res := make([]SkillManifest, 0, len(names))
+	for _, name := range names {
+		res = append(res, sm.skills[name])
+	}
+	return res
+}
+
+// IsResearchCapable reports whether the named skill exists and is authorized for research agents.
+func (sm *SkillManager) IsResearchCapable(name string) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	skill, exists := sm.skills[name]
+	if !exists {
+		return false
+	}
+	return isResearchSkill(skill)
+}
+
+// GetResearchSkillsPromptExtension formats research-capable skills as extra actions for WebResearcherAgent.
+func (sm *SkillManager) GetResearchSkillsPromptExtension() string {
+	researchSkills := sm.ListResearchSkills()
+	if len(researchSkills) == 0 {
+		return ""
+	}
+
+	var sb strings.Builder
+	sb.WriteString("\n\n--- SKILLS DE RECHERCHE DISPONIBLES ---\n")
+	sb.WriteString("Tu peux aussi utiliser ces skills spécialisés (mets le nom exact dans \"type\" et la requête précise dans \"target\") :\n")
+	for _, skill := range researchSkills {
+		sb.WriteString(fmt.Sprintf("- \"skill_%s\" : %s\n", skill.Name, skill.Description))
+	}
+	return sb.String()
+}
+
+var simulatedStubPattern = regexp.MustCompile(`(?i)(#.*simul|print\s*\([^)]*simul|implémente la logique de la brique ici|simulation de )`)
+
+// isSimulatedStubCode detects placeholder or simulated scripts that don't actually execute the task.
+func isSimulatedStubCode(pyCode string) bool {
+	return simulatedStubPattern.MatchString(pyCode)
+}
+
 // ExecuteSkill runs the skill's run.py with the provided query.
 func (sm *SkillManager) ExecuteSkill(ctx context.Context, name string, query string) (string, error) {
 	sm.mu.RLock()
@@ -193,6 +255,7 @@ CRITÈRES DE SUCCÈS:
 1. Tu dois écrire un script Python robuste ('run.py'). Il recevra un seul argument en ligne de commande (sys.argv[1]) qui est la "query" (la requête de l'utilisateur).
 2. Le script doit imprimer (print) son résultat sur stdout. Seul le stdout sera lu.
 3. Tu dois gérer les exceptions (try/except) pour ne pas crasher violemment.
+4. INTERDICTION ABSOLUE DE SIMULATION : N'écris JAMAIS de code simulé, factice, placeholder ou "dans un environnement réel...". Utilise de vraies commandes, fichiers ou API réelles ; si une dépendance manque, renvoie une erreur explicite.
 
 FORMAT DE RÉPONSE OBLIGATOIRE :
 Tu dois fournir EXACTEMENT DEUX blocs de code : d'abord le JSON du manifest, puis le code Python.
@@ -328,6 +391,14 @@ Ne mets aucun texte avant ou après ces deux blocs. Ton JSON doit être syntaxiq
 			lastErr = fmt.Errorf("le LLM a retourné un nom vide dans le JSON")
 			messages = append(messages, llm.Message{Role: llm.RoleAssistant, Content: resp})
 			messages = append(messages, llm.Message{Role: llm.RoleUser, Content: "Le champ 'name' est vide dans le JSON. Recommence."})
+			continue
+		}
+
+		if isSimulatedStubCode(pyStr) {
+			lastErr = fmt.Errorf("le script généré contient une simulation ou un placeholder non implémenté")
+			fmt.Printf("[SkillManager] Rejet du script simulé/placeholder pour '%s'. Demande d'implémentation réelle.\n", payload.Name)
+			messages = append(messages, llm.Message{Role: llm.RoleAssistant, Content: resp})
+			messages = append(messages, llm.Message{Role: llm.RoleUser, Content: "Ton script Python contient du code simulé ou un placeholder. Implémente la vraie logique exécutable (vraies commandes système, lecture de fichiers ou appels HTTP/API réels) sans aucune simulation, et renvoie les deux blocs."})
 			continue
 		}
 

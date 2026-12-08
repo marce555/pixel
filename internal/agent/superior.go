@@ -43,6 +43,10 @@ type SuperiorAgent struct {
 	voiceBridge    *voice.VoiceBridgeManager
 	sleepManager   *SleepManager
 
+	deviceBroadcaster DeviceBroadcaster
+	phoneStateOnce    sync.Once
+	phoneState        *PhoneBridgeState
+
 	activeClientMu sync.RWMutex
 	activeClient   string // "pc" (default) or "android" / "mobile"
 }
@@ -2900,6 +2904,16 @@ func (a *SuperiorAgent) ProcessInputStreamWithBridge(ctx context.Context, input 
 			time.October: "octobre", time.November: "novembre", time.December: "décembre",
 		}
 		out <- fmt.Sprintf("Nous sommes le %s %d %s %d, et il est %02dh%02d.", weekdays[now.Weekday()], now.Day(), months[now.Month()], now.Year(), now.Hour(), now.Minute())
+		close(out)
+		close(errs)
+		return out, closedBridgeChan(), errs
+	}
+
+	// Actions Smartphone (Navigation GPS Maps/Waze, SMS entrants/sortants, lieux favoris) — 0ms latence
+	if handled, reply := a.tryHandlePhoneAction(ctx, input); handled {
+		out := make(chan string, 1)
+		errs := make(chan error, 1)
+		out <- reply
 		close(out)
 		close(errs)
 		return out, closedBridgeChan(), errs

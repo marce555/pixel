@@ -682,13 +682,38 @@ Réponds UNIQUEMENT avec les mots-clés de recherche, sans guillemets, sans ponc
 	topic = strings.TrimSpace(topic)
 	fmt.Printf("[CuriosityAgent] Sujet de réflexion choisi : %s\n", topic)
 
-	log.Println("[CuriosityAgent] Pensée interne. Étape 2 : Recherche sur Wikipédia...")
-	knowledge, err := c.webAgent.SearchWikipedia(topic)
-	if err != nil {
-		fmt.Printf("[CuriosityAgent] Erreur recherche wikipedia: %v. Tentative de recherche générale...\n", err)
-		knowledge, err = c.webAgent.SearchWeb(topic)
+	log.Println("[CuriosityAgent] Pensée interne. Étape 2 : Recherche académique & Wikipédia...")
+	var knowledgeParts []string
+
+	// 2a. Littérature primaire via academic_radar si disponible
+	c.mu.Lock()
+	sm := c.skillManager
+	c.mu.Unlock()
+	if sm != nil && sm.IsResearchCapable("academic_radar") {
+		acadCtx, cancelAcad := context.WithTimeout(ctx, 12*time.Second)
+		acadRes, acadErr := sm.ExecuteSkill(acadCtx, "academic_radar", topic+" --top 3")
+		cancelAcad()
+		if acadErr == nil && strings.TrimSpace(acadRes) != "" && !strings.HasPrefix(strings.TrimSpace(acadRes), "Aucune étude") && !strings.HasPrefix(strings.TrimSpace(acadRes), "Erreur") {
+			knowledgeParts = append(knowledgeParts, acadRes)
+		}
 	}
-	if err != nil || strings.TrimSpace(knowledge) == "" {
+
+	// 2b. Synthèse encyclopédique Wikipédia (ou repli Web si aucune source primaire)
+	wikiRes, wikiErr := c.webAgent.SearchWikipedia(topic)
+	if wikiErr == nil && strings.TrimSpace(wikiRes) != "" {
+		knowledgeParts = append(knowledgeParts, wikiRes)
+	} else if len(knowledgeParts) == 0 {
+		fmt.Printf("[CuriosityAgent] Erreur recherche wikipedia: %v. Tentative de recherche générale...\n", wikiErr)
+		webRes, webErr := c.webAgent.SearchWeb(topic)
+		if webErr == nil && strings.TrimSpace(webRes) != "" {
+			knowledgeParts = append(knowledgeParts, webRes)
+		} else {
+			err = webErr
+		}
+	}
+
+	knowledge := strings.Join(knowledgeParts, "\n\n")
+	if strings.TrimSpace(knowledge) == "" {
 		fmt.Printf("[CuriosityAgent] Aucune source trouvée pour '%s' (%v). Pensée avortée pour éviter toute interpellation creuse.\n", topic, err)
 		return
 	}
@@ -859,6 +884,20 @@ func (c *CuriosityAgent) generateSelfQuestioning(ctx context.Context) {
 		selfState := c.selfAwareness.IntrospectForCuriosity(ctx)
 		if selfState != "" {
 			memoryBlock.WriteString("\n" + selfState + "\n")
+		}
+	}
+
+	// Ponts associatifs / sérendipité LTM pour nourrir l'intuition critique
+	c.mu.Lock()
+	sm := c.skillManager
+	c.mu.Unlock()
+	if sm != nil && sm.IsResearchCapable("ltm_bridge_finder") {
+		bridgeCtx, cancelBridge := context.WithTimeout(ctx, 10*time.Second)
+		bridges, err := sm.ExecuteSkill(bridgeCtx, "ltm_bridge_finder", "serendipity --top 2")
+		cancelBridge()
+		if err == nil && strings.TrimSpace(bridges) != "" {
+			memoryBlock.WriteString("\nPONTS CONCEPTUELS INATTENDUS DÉTECTÉS DANS TA LTM (SÉRENDIPITÉ) :\n")
+			memoryBlock.WriteString(bridges + "\n")
 		}
 	}
 

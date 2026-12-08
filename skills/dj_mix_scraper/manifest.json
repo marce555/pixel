@@ -1,5 +1,7 @@
 {
   "name": "dj_mix_scraper",
+  "category": "music",
+  "research_capable": true,
   "description": "Recherche avancée de titres et d'idées de mixage par mot-clé thématique en scrapant des sites DJ spécialisés (MixesDB, 1001Tracklists, RemixRotation / Beatport & Traxsource, Deezer DJ Playlists, Official Dance Charts) avec enrichissement BPM / Clé Camelot (SongBPM), filtrage BPM compatible et classement des véritables Hits prêts à télécharger en qualité Hi-Fi via yt-dlp.",
   "executable": "python3",
   "script": "run.py",

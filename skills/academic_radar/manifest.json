@@ -1,0 +1,7 @@
+{
+  "name": "academic_radar",
+  "category": "research",
+  "research_capable": true,
+  "description": "Recherche multi-sources dans la littérature scientifique primaire (OpenAlex, arXiv, PubMed, CrossRef) avec déduplication par DOI, nombre de citations, résumés vérifiés, liens Open Access, exploration des papiers citants (--citing DOI) et mode contre-thèse (--counterpoint).",
+  "router_instructions": "Utilise 'skill_academic_radar' dès que l'utilisateur demande des études scientifiques, papiers de recherche, articles académiques, sources primaires, preuves expérimentales, méta-analyses, contre-thèses ou citations vérifiées (DOI, arXiv, PubMed, neurosciences, physique, IA, acoustique, psychologie, philosophie). Mets les mots-clés scientifiques (et éventuellement --recent, --cited, --counterpoint ou --citing <DOI>) dans 'query'."
+}

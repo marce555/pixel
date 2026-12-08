@@ -1,84 +1,99 @@
-import sys
+#!/usr/bin/env python3
+import glob
+import json
 import os
 import subprocess
-import re
+import sys
+
+
+def read_from_sensors():
+    """Lit les températures réelles via `sensors -j` (lm_sensors)."""
+    try:
+        res = subprocess.run(
+            ["sensors", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        data = json.loads(res.stdout)
+    except Exception:
+        return None
+
+    readings = []
+    for chip, features in data.items():
+        if not isinstance(features, dict):
+            continue
+        for label, values in features.items():
+            if not isinstance(values, dict):
+                continue
+            for key, val in values.items():
+                if key.endswith("_input") and "temp" in key and isinstance(val, (int, float)):
+                    # Filtre les valeurs manifestement aberrantes
+                    if -20.0 <= val <= 130.0:
+                        readings.append((chip, label, round(float(val), 1)))
+    return readings
+
+
+def read_from_sysfs():
+    """Fallback sans dépendance externe via /sys/class/hwmon."""
+    readings = []
+    for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        name_path = os.path.join(hwmon, "name")
+        chip = "hwmon"
+        if os.path.exists(name_path):
+            try:
+                chip = open(name_path).read().strip()
+            except Exception:
+                pass
+        for temp_file in sorted(glob.glob(os.path.join(hwmon, "temp*_input"))):
+            try:
+                raw = int(open(temp_file).read().strip())
+                val = round(raw / 1000.0, 1)
+                if not (-20.0 <= val <= 130.0):
+                    continue
+                label_file = temp_file.replace("_input", "_label")
+                label = os.path.basename(temp_file).replace("_input", "")
+                if os.path.exists(label_file):
+                    label = open(label_file).read().strip() or label
+                readings.append((chip, label, val))
+            except Exception:
+                continue
+    return readings
+
 
 def main():
     try:
-        if len(sys.argv) < 2:
-            print("Erreur : Aucun argument fourni. Utilise 'read_system_temp <query>'")
+        query = sys.argv[1].lower() if len(sys.argv) > 1 else ""
+        readings = read_from_sensors()
+        if not readings:
+            readings = read_from_sysfs()
+
+        if not readings:
+            print("Aucun capteur de température lisible trouvé sur le système.")
             return
 
-        query = sys.argv[1].lower()
+        # Filtrage léger si la requête cible un composant précis
+        if any(k in query for k in ("cpu", "processeur", "ryzen", "core")):
+            filtered = [r for r in readings if any(c in r[0].lower() or c in r[1].lower() for c in ("k10temp", "coretemp", "tctl", "tdie", "cpu", "package"))]
+            if filtered:
+                readings = filtered
+        elif any(k in query for k in ("nvme", "ssd", "disque", "disk")):
+            filtered = [r for r in readings if "nvme" in r[0].lower() or "drivetemp" in r[0].lower()]
+            if filtered:
+                readings = filtered
+        elif any(k in query for k in ("gpu", "carte graphique", "radeon", "amdgpu")):
+            filtered = [r for r in readings if any(c in r[0].lower() for c in ("amdgpu", "nouveau", "nvidia", "radeon"))]
+            if filtered:
+                readings = filtered
 
-        # Fonction pour exécuter une commande et récupérer le premier nombre trouvé
-        def get_sensor_value(cmd):
-            try:
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
-                if result.returncode != 0:
-                    return None
-                # Chercher le premier nombre dans la sortie
-                match = re.search(r'\d+\.?\d*', result.stdout)
-                if match:
-                    return float(match.group())
-                return None
-            except Exception:
-                return None
-
-        # Fonction pour lire directement /sys/class/thermal
-        def get_thermal_value(path):
-            try:
-                if os.path.exists(path):
-                    with open(path, 'r') as f:
-                        content = f.read().strip()
-                        # Nettoyer le contenu (souvent contient des unités ou des suffixes)
-                        match = re.search(r'(\d+\.?\d*)', content)
-                        if match:
-                            return float(match.group())
-            except Exception:
-                pass
-            return None
-
-        results = {}
-
-        # Tentative 1: lm-sensors
-        if "cpu" in query or "processeur" in query:
-            temp = get_sensor_value("sensors | grep -i cpu")
-            if temp is not None:
-                results["CPU"] = f"{temp:.1f} °C"
-        
-        # Tentative 2: lm-sensors pour le boîtier
-        if "case" in query or "coffre" in query or "boitier" in query:
-            temp = get_sensor_value("sensors | grep -i case")
-            if temp is not None:
-                results["Boîtier"] = f"{temp:.1f} °C"
-
-        # Tentative 3: Lecture directe /sys/class/thermal (fallback)
-        if not results and ("temp" in query or "chaleur" in query):
-            thermal_zones = [
-                "/sys/class/thermal/thermal_zone0/temp",
-                "/sys/class/thermal/thermal_zone1/temp",
-                "/sys/class/thermal/thermal_zone2/temp",
-                "/sys/class/thermal/thermal_zone3/temp",
-                "/sys/class/thermal/thermal_zone4/temp"
-            ]
-            for zone in thermal_zones:
-                val = get_thermal_value(zone)
-                if val is not None:
-                    results["Zone " + zone.split('/')[-1]] = f"{val:.1f} °C"
-                    break
-
-        # Si aucune donnée n'a été trouvée
-        if not results:
-            print("Aucune donnée thermique disponible. Assurez-vous que lm-sensors est installé et que les données thermiques sont activées.")
-        else:
-            # Affichage formaté
-            print("Températures système détectées :")
-            for component, value in results.items():
-                print(f"  - {component}: {value}")
-
+        print("Températures système actuelles :")
+        for chip, label, val in readings:
+            print(f"- {chip} / {label} : {val:.1f} °C")
     except Exception as e:
-        print(f'Erreur : {e}')
+        print(f"Erreur lecture températures : {e}")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

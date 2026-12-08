@@ -221,6 +221,7 @@ func main() {
 	codeProvider.SetDefaultSlotID(llm.SlotBackground)
 
 	skillManager := skills.NewSkillManager(codeProvider, "skills")
+	webResearcher.SetSkillManager(skillManager)
 	taskScheduler.RegisterHandler("build_skill", skills.NewBuildSkillHandlerWithBroadcaster(skillManager, eventHub))
 
 	taskScheduler.Start(ctx)
@@ -248,6 +249,7 @@ func main() {
 	superior.SetSelfAwareness(selfAwareness)
 	superior.SetVoiceBridge(voiceBridge)
 	superior.SetSleepManager(sleepManager)
+	superior.SetDeviceBroadcaster(eventHub)
 
 	sleepManager.SetSelfAwareness(selfAwareness)
 

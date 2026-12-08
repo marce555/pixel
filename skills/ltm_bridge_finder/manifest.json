@@ -1,0 +1,7 @@
+{
+  "name": "ltm_bridge_finder",
+  "category": "research",
+  "research_capable": true,
+  "description": "Explore la mémoire vectorielle à long terme (LTM) de Pixel pour découvrir des ponts conceptuels inattendus (sérendipité, analogies inter-domaines, souvenirs oubliés qui résonnent avec un sujet ou avec les objectifs dynamiques actifs).",
+  "router_instructions": "Utilise 'skill_ltm_bridge_finder' si l'utilisateur demande à Pixel de faire des liens originaux dans sa mémoire, de trouver des ponts conceptuels, des analogies inattendues, des résonances dans ses souvenirs LTM ou des idées croisées autour d'un thème ou de ses objectifs. Mets le thème/sujet dans 'query', ou 'serendipity' si aucun thème précis n'est donné."
+}
